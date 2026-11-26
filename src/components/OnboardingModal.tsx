@@ -6,10 +6,11 @@ import {
   fetchCurrentProfile,
   fetchUserWorkspaces,
   sendPasswordResetEmail,
+  signInWithGoogleSupabase,
   signInWithSupabase,
   signUpWithSupabase,
 } from '../lib/supabaseApi';
-import type { ManagedUser, PlanTier } from '../types/admin';
+import type { ManagedUser } from '../types/admin';
 import { TrustIndicators } from './TrustIndicators';
 
 export type OnboardingMode = 'register' | 'audit' | 'signin';
@@ -39,6 +40,29 @@ function isValidDomainOrUrl(raw: string): boolean {
   }
 }
 
+function GoogleIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.5 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.9 9.1-9.3 0-.6-.1-1.1-.2-1.6H12z"
+      />
+      <path
+        fill="#34A853"
+        d="M3.6 7.3l3.2 2.3C7.7 7.5 9.7 6 12 6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.5 14.6 2.5 12 2.5 8.3 2.5 5.1 4.6 3.6 7.3z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M12 21.5c2.5 0 4.7-.8 6.3-2.3l-2.9-2.4c-.8.5-1.9.9-3.4.9-2.6 0-4.8-1.7-5.6-4.1l-3.2 2.5c1.5 3.1 4.8 5.4 8.8 5.4z"
+      />
+      <path
+        fill="#4285F4"
+        d="M21.1 12.2c0-.6-.1-1.1-.2-1.6H12v3.9h5.5c-.3 1.2-1 2.2-2.1 2.9l2.9 2.4c1.7-1.6 2.8-4 2.8-7.6z"
+      />
+    </svg>
+  );
+}
+
 export function OnboardingModal({
   isOpen,
   initialMode,
@@ -64,6 +88,7 @@ export function OnboardingModal({
 
   // Registration / Sign-in State
   const [registerSubmitting, setRegisterSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [registerSuccess, setRegisterSuccess] = useState(false);
   const [emailConfirmationPending, setEmailConfirmationPending] = useState(false);
 
@@ -77,6 +102,7 @@ export function OnboardingModal({
     setAuditRunning(false);
     setAuditComplete(false);
     setRegisterSubmitting(false);
+    setGoogleSubmitting(false);
     setRegisterSuccess(false);
     setEmailConfirmationPending(false);
     if (initialMode === 'register') {
@@ -118,6 +144,8 @@ export function OnboardingModal({
         email: profile.email,
         company: ws.company,
         domain: ws.domain,
+        role: profile.role,
+        isOwner: profile.is_owner,
         plan: ws.plan,
         status: ws.status,
         promptsPerWeekLimit: ws.prompts_per_week_limit,
@@ -129,6 +157,34 @@ export function OnboardingModal({
       return true;
     }
     return false;
+  };
+
+  const handleGoogleAuth = async (intent: 'register' | 'signin') => {
+    setErrorMsg('');
+    setInfoNotice('');
+    trackEvent('section_conversion', {
+      section: sourceSection,
+      label: `google_${intent}`,
+    });
+
+    if (!supabaseReady) {
+      setInfoNotice(
+        'Google sign-in activates automatically once VITE_SUPABASE_URL & VITE_SUPABASE_PUBLISHABLE_KEY are configured and Google OAuth is enabled in Supabase.'
+      );
+      return;
+    }
+
+    setGoogleSubmitting(true);
+    try {
+      await signInWithGoogleSupabase(window.location.origin);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start Google sign-in right now.'
+      );
+      setGoogleSubmitting(false);
+    }
   };
 
   const handleRunAudit = (e: React.FormEvent) => {
@@ -203,7 +259,6 @@ export function OnboardingModal({
           fullName: fullName.trim(),
           company: fullName.trim(),
           domain: hostname,
-          plan: (plan as PlanTier) || 'starter',
         });
         trackEvent('registration_complete', {
           section: sourceSection,
@@ -243,12 +298,18 @@ export function OnboardingModal({
       setErrorMsg('Enter your account email and password.');
       return;
     }
+    if (!supabaseReady) {
+      setInfoNotice(
+        'Customer login activates once Supabase Auth credentials are configured in your environment variables.'
+      );
+      return;
+    }
     setRegisterSubmitting(true);
     try {
       await signInWithSupabase(workEmail.trim(), passwordInput);
       const opened = await hydrateAndOpenSupabaseWorkspace();
       if (!opened) {
-        setErrorMsg('Signed in, but no workspace was found yet.');
+        setErrorMsg('Signed in, but no active workspace was found for this account.');
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid email or password.');
@@ -262,6 +323,10 @@ export function OnboardingModal({
     setInfoNotice('');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(workEmail.trim())) {
       setErrorMsg('Enter your email above first, then click Forgot Password.');
+      return;
+    }
+    if (!supabaseReady) {
+      setInfoNotice('Password recovery emails activate once Supabase Auth is configured.');
       return;
     }
     try {
@@ -314,29 +379,27 @@ export function OnboardingModal({
             >
               Free Website Audit
             </button>
-            {supabaseReady && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('signin');
-                  setErrorMsg('');
-                  setInfoNotice('');
-                }}
-                className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  mode === 'signin' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <LogIn className="w-3 h-3" />
-                <span>Sign In</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMode('signin');
+                setErrorMsg('');
+                setInfoNotice('');
+              }}
+              className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                mode === 'signin' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <LogIn className="w-3 h-3" />
+              <span>Log in</span>
+            </button>
           </div>
 
           <button
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -461,11 +524,34 @@ export function OnboardingModal({
             <div className="space-y-5">
               <div>
                 <h2 id="onboarding-modal-title" className="font-display text-xl font-bold text-white">
-                  Sign in to your AEOBeacon Workspace
+                  Log in to your AEOBeacon Workspace
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
                   Access your tracked domains, audit findings, and optimization checklists.
                 </p>
+              </div>
+
+              {/* Continue with Google Button */}
+              <button
+                type="button"
+                disabled={googleSubmitting}
+                onClick={() => handleGoogleAuth('signin')}
+                className="w-full inline-flex items-center justify-center gap-2.5 py-2.5 px-4 text-sm font-semibold text-slate-900 bg-white hover:bg-slate-100 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+              >
+                {googleSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-700" />
+                ) : (
+                  <GoogleIcon />
+                )}
+                <span>Continue with Google</span>
+              </button>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-slate-800" />
+                <span className="px-3 text-[11px] text-slate-500 uppercase tracking-wider">
+                  or log in with email
+                </span>
+                <div className="flex-grow border-t border-slate-800" />
               </div>
 
               <form onSubmit={handleSignIn} className="space-y-3.5">
@@ -528,6 +614,21 @@ export function OnboardingModal({
                   )}
                 </button>
               </form>
+
+              <p className="text-center text-xs text-slate-400">
+                New to AEOBeacon?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('register');
+                    setErrorMsg('');
+                    setInfoNotice('');
+                  }}
+                  className="text-teal-400 hover:text-teal-300 font-semibold cursor-pointer"
+                >
+                  Create a free account
+                </button>
+              </p>
             </div>
           ) : registerSuccess ? (
             <div className="py-6 text-center space-y-4">
@@ -541,7 +642,7 @@ export function OnboardingModal({
                 {emailConfirmationPending ? (
                   <>
                     We sent a verification link to <span className="text-white font-semibold">{workEmail}</span>.
-                    Once confirmed, your <span className="text-teal-300 font-semibold">{plan}</span> workspace for{' '}
+                    Once confirmed, your <span className="text-teal-300 font-semibold">Starter</span> workspace for{' '}
                     <span className="font-mono text-white">{normalizedDomain}</span> will open automatically.
                   </>
                 ) : (
@@ -562,7 +663,7 @@ export function OnboardingModal({
               </button>
             </div>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div>
                 <h2 id="onboarding-modal-title" className="font-display text-xl font-bold text-white">
                   Start Free with AEOBeacon
@@ -571,6 +672,29 @@ export function OnboardingModal({
                   Monitor AI visibility, compare competitors, and audit your site—no credit card or
                   sales call required.
                 </p>
+              </div>
+
+              {/* Continue with Google Sign-Up */}
+              <button
+                type="button"
+                disabled={googleSubmitting}
+                onClick={() => handleGoogleAuth('register')}
+                className="w-full inline-flex items-center justify-center gap-2.5 py-2.5 px-4 text-sm font-semibold text-slate-900 bg-white hover:bg-slate-100 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+              >
+                {googleSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-700" />
+                ) : (
+                  <GoogleIcon />
+                )}
+                <span>Sign up with Google</span>
+              </button>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-slate-800" />
+                <span className="px-3 text-[11px] text-slate-500 uppercase tracking-wider">
+                  or sign up with work email
+                </span>
+                <div className="flex-grow border-t border-slate-800" />
               </div>
 
               <form onSubmit={handleRegister} className="space-y-3.5">
@@ -654,8 +778,9 @@ export function OnboardingModal({
                 )}
 
                 {errorMsg && <p className="text-xs text-red-400">{errorMsg}</p>}
+                {infoNotice && <p className="text-xs text-teal-300">{infoNotice}</p>}
 
-                <div className="pt-2">
+                <div className="pt-1">
                   <button
                     type="submit"
                     disabled={registerSubmitting}
@@ -675,6 +800,21 @@ export function OnboardingModal({
                   </button>
                 </div>
               </form>
+
+              <p className="text-center text-xs text-slate-400">
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signin');
+                    setErrorMsg('');
+                    setInfoNotice('');
+                  }}
+                  className="text-teal-400 hover:text-teal-300 font-semibold cursor-pointer"
+                >
+                  Log in
+                </button>
+              </p>
             </div>
           )}
         </div>

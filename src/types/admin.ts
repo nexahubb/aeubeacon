@@ -1,3 +1,5 @@
+export type AccountRole = 'OWNER' | 'ADMIN' | 'CUSTOMER';
+
 export type PlanTier = 'starter' | 'growth' | 'agency' | 'enterprise';
 
 export interface ManagedUser {
@@ -6,13 +8,23 @@ export interface ManagedUser {
   email: string;
   company: string;
   domain: string;
+  role: AccountRole;
   plan: PlanTier;
   status: 'active' | 'suspended';
-  isOwner?: boolean;
+  isOwner: boolean;
   promptsPerWeekLimit: number;
   auditPagesLimit: number;
   llmsCount: number;
   createdAt: string;
+}
+
+export interface AdminAssignmentSummary {
+  id: string;
+  email: string;
+  name: string;
+  role: 'OWNER' | 'ADMIN';
+  status: 'active' | 'suspended';
+  appointedAt: string;
 }
 
 export interface SiteConfig {
@@ -25,9 +37,17 @@ export interface SiteConfig {
   agencyAnnualPrice: number;
 }
 
+export interface IntegrationsStatus {
+  supabaseConnected: boolean;
+  geminiConfigured: boolean;
+  ownerMfaRequired: boolean;
+  persistenceMode: 'supabase' | 'memory-preview';
+}
+
 export interface AdminAuditLog {
   id: string;
   actor: string;
+  actorRole?: AccountRole | 'SYSTEM';
   action: string;
   target: string;
   timestamp: string;
@@ -75,11 +95,23 @@ export interface AnalyticsSummary {
   storedEventsCap: number;
 }
 
+export interface AdminSessionUser {
+  email: string;
+  name: string;
+  role: 'OWNER' | 'ADMIN';
+  isOwner: boolean;
+  mfaEnrolled: boolean;
+  mfaVerified: boolean;
+  reauthValid: boolean;
+}
+
 export interface AdminOverviewData {
+  currentUser: AdminSessionUser;
   assignedEmail: string;
-  adminEmails: string[];
+  adminsList: AdminAssignmentSummary[];
   users: ManagedUser[];
   siteConfig: SiteConfig;
+  integrationsStatus: IntegrationsStatus;
   auditLogs: AdminAuditLog[];
   leads: LeadRecord[];
   analyticsSummary: AnalyticsSummary;
@@ -87,6 +119,8 @@ export interface AdminOverviewData {
 }
 
 export interface AdminAuthStatus {
-  hasAssignedEmails: boolean;
+  hasAssignedOwner: boolean;
   mode: 'env' | 'claimed' | 'unclaimed';
+  allowPreviewBootstrap: boolean;
+  supabaseAuthEnabled: boolean;
 }

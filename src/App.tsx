@@ -18,7 +18,7 @@ import {
   fetchUserWorkspaces,
   signOutSupabase,
 } from './lib/supabaseApi';
-import type { ManagedUser, SiteConfig } from './types/admin';
+import type { AdminSessionUser, ManagedUser, SiteConfig } from './types/admin';
 
 const CapabilitiesSuite = lazy(() =>
   import('./components/CapabilitiesSuite').then((m) => ({ default: m.CapabilitiesSuite }))
@@ -64,9 +64,8 @@ export default function App() {
   const [demoTab, setDemoTab] = useState<DemoTabId>('visibility');
   const [videoPlaySignal, setVideoPlaySignal] = useState(0);
 
-  // Memory-only admin session & view mode switching
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  // Cookie-backed console session (OWNER or ADMIN) & view mode switching
+  const [adminUser, setAdminUser] = useState<AdminSessionUser | null>(null);
   const [adminAuthOpen, setAdminAuthOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('public');
   const [activeUser, setActiveUser] = useState<ManagedUser | null>(null);
@@ -89,6 +88,18 @@ export default function App() {
       .catch(() => {
         // Non-blocking config load
       });
+
+    // Restore HttpOnly cookie session if present
+    fetch('/api/admin/session', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { authenticated?: boolean; user?: AdminSessionUser } | null) => {
+        if (data?.authenticated && data.user) {
+          setAdminUser(data.user);
+        }
+      })
+      .catch(() => {
+        // Non-blocking session probe
+      });
   }, []);
 
   // Hydrate Supabase Auth session if configured
@@ -110,6 +121,8 @@ export default function App() {
           email: profile.email,
           company: ws.company,
           domain: ws.domain,
+          role: profile.role,
+          isOwner: profile.is_owner,
           plan: ws.plan,
           status: ws.status,
           promptsPerWeekLimit: ws.prompts_per_week_limit,
@@ -186,6 +199,12 @@ export default function App() {
     setOnboardingOpen(true);
   };
 
+  const openSignIn = (section: string) => {
+    setOnboardingMode('signin');
+    setSourceSection(section);
+    setOnboardingOpen(true);
+  };
+
   const openFreeAudit = (section: string) => {
     setOnboardingMode('audit');
     setSourceSection(section);
@@ -209,15 +228,14 @@ export default function App() {
     scrollToSection('interactive-demo');
   };
 
-  const handleAdminAuthenticated = (payload: { token: string; email: string; name: string }) => {
-    setAdminToken(payload.token);
-    setAdminEmail(payload.email);
+  const handleAdminAuthenticated = (user: AdminSessionUser) => {
+    setAdminUser(user);
     setAdminAuthOpen(false);
     setViewMode('admin');
   };
 
   const handleSwitchToUserView = async () => {
-    if (!adminToken) return;
+    if (!adminUser) return;
     if (activeUser) {
       setViewMode('user');
       return;
@@ -225,11 +243,12 @@ export default function App() {
     try {
       const res = await fetch('/api/admin/impersonate', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
-        body: JSON.stringify({ userId: 'usr-owner' }),
+        body: JSON.stringify({}),
       });
       if (res.status === 401) {
         handleLockSession();
@@ -246,25 +265,26 @@ export default function App() {
   };
 
   const handleLockSession = () => {
-    const currentToken = adminToken;
-    setAdminToken(null);
-    setAdminEmail(null);
+    setAdminUser(null);
     setActiveUser(null);
     setViewMode('public');
-    if (currentToken) {
-      fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${currentToken}` },
-      }).catch(() => {});
-    }
+    fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => {});
   };
 
-  const ownerSwitcherBar = adminToken ? (
+  const ownerSwitcherBar = adminUser ? (
     <div className="sticky top-0 z-50 bg-[#040813] border-b border-blue-500/40 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
       <div className="flex items-center gap-1.5 text-teal-300 font-medium min-w-0">
         <ShieldCheck className="w-4 h-4 shrink-0" />
-        <span className="whitespace-nowrap">Owner Mode</span>
-        {adminEmail && <span className="hidden md:inline font-mono text-slate-400 truncate">({adminEmail})</span>}
+        <span className="whitespace-nowrap">
+          {adminUser.isOwner ? 'Owner Mode' : 'Admin Mode'}
+        </span>
+        <span className="hidden md:inline font-mono text-slate-400 truncate">
+          ({adminUser.email})
+        </span>
       </div>
 
       <div className="flex items-center gap-1.5 overflow-x-auto">
@@ -278,7 +298,7 @@ export default function App() {
           }`}
         >
           <ShieldCheck className="w-3.5 h-3.5" />
-          <span>Admin</span>
+          <span>{adminUser.isOwner ? 'Owner' : 'Admin'}</span>
         </button>
 
         <button
@@ -321,12 +341,12 @@ export default function App() {
     </div>
   ) : null;
 
-  if (adminToken && viewMode === 'admin') {
+  if (adminUser && viewMode === 'admin') {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
         {ownerSwitcherBar}
         <AdminDashboard
-          token={adminToken}
+          sessionUser={adminUser}
           onEnterUserDashboard={(user) => {
             setActiveUser(user);
             setViewMode('user');
@@ -334,10 +354,7 @@ export default function App() {
           onViewPublicSite={() => setViewMode('public')}
           onLockSession={handleLockSession}
           onConfigUpdated={(next) => setSiteConfig(next)}
-          onSessionUpdated={(nextToken, nextEmail) => {
-            setAdminToken(nextToken);
-            setAdminEmail(nextEmail);
-          }}
+          onSessionUpdated={(nextUser) => setAdminUser(nextUser)}
         />
       </div>
     );
@@ -349,7 +366,7 @@ export default function App() {
     setViewMode('public');
   };
 
-  if (adminToken && viewMode === 'user' && activeUser) {
+  if (adminUser && viewMode === 'user' && activeUser) {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
         {ownerSwitcherBar}
@@ -363,7 +380,7 @@ export default function App() {
     );
   }
 
-  if (!adminToken && supabaseUser && viewMode === 'user') {
+  if (!adminUser && supabaseUser && viewMode === 'user') {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
         <UserDashboard
@@ -382,7 +399,7 @@ export default function App() {
       <CursorFollower />
       {ownerSwitcherBar}
 
-      {!adminToken && supabaseUser && (
+      {!adminUser && supabaseUser && (
         <div className="bg-[#0B1224] border-b border-teal-500/40 px-4 py-2 flex items-center justify-between gap-3 text-xs">
           <span className="text-slate-300 truncate">
             Signed in as <strong className="text-white">{supabaseUser.email}</strong> ({supabaseUser.domain})
@@ -412,7 +429,10 @@ export default function App() {
         </div>
       )}
 
-      <Navbar onStartFree={(sec) => openRegistration(sec)} />
+      <Navbar
+        onStartFree={(sec) => openRegistration(sec)}
+        onLogIn={(sec) => openSignIn(sec)}
+      />
 
       <main className="flex-1">
         <HeroSection
@@ -458,7 +478,7 @@ export default function App() {
             onExplorePlatform={() => scrollToSection('platform')}
             onOpenInfoModal={(key) => setInfoModalKey(key)}
             onOpenAdminLogin={() => {
-              if (adminToken) {
+              if (adminUser) {
                 setViewMode('admin');
               } else {
                 setAdminAuthOpen(true);

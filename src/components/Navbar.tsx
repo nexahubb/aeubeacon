@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
-import { Menu, X } from 'lucide-react';
+import { LogIn, Menu, X } from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
 
 interface NavbarProps {
   onStartFree: (sourceSection: string) => void;
+  onLogIn: (sourceSection: string) => void;
 }
 
 const NAV_LINKS = [
@@ -14,7 +15,7 @@ const NAV_LINKS = [
   { label: 'FAQ', href: '#faq' },
 ];
 
-export function Navbar({ onStartFree }: NavbarProps) {
+export function Navbar({ onStartFree, onLogIn }: NavbarProps) {
   const [scrolled, setScrolled] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -39,7 +40,7 @@ export function Navbar({ onStartFree }: NavbarProps) {
           : 'bg-[#060B19]/80 backdrop-blur-sm border-b border-transparent'
       }`}
     >
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
         {/* Zone 1: Single-element Brand Wordmark */}
         <a
           href="#top"
@@ -74,8 +75,20 @@ export function Navbar({ onStartFree }: NavbarProps) {
           ))}
         </nav>
 
-        {/* Zone 3: Single primary action */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Zone 3: Log in & Start Free actions */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              trackEvent('section_conversion', { section: 'navbar', label: 'Log in' });
+              onLogIn('navbar');
+            }}
+            className="hidden sm:inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-200 hover:text-white bg-[#0B1224] hover:bg-[#111A36] border border-slate-700/80 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogIn className="w-3.5 h-3.5 text-teal-400" />
+            <span>Log in</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -112,7 +125,20 @@ export function Navbar({ onStartFree }: NavbarProps) {
               {link.label}
             </a>
           ))}
-          <div className="pt-2">
+          <div className="pt-2 grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false);
+                trackEvent('section_conversion', { section: 'navbar_mobile', label: 'Log in' });
+                onLogIn('navbar_mobile');
+              }}
+              className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 text-sm font-medium text-slate-200 hover:text-white bg-[#060B19] border border-slate-700 rounded-lg transition-colors cursor-pointer"
+            >
+              <LogIn className="w-4 h-4 text-teal-400" />
+              <span>Log in</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -120,7 +146,7 @@ export function Navbar({ onStartFree }: NavbarProps) {
                 trackEvent('section_conversion', { section: 'navbar_mobile', label: 'Start Free' });
                 onStartFree('navbar_mobile');
               }}
-              className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors cursor-pointer"
+              className="py-2.5 px-4 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors cursor-pointer"
             >
               Start Free
             </button>

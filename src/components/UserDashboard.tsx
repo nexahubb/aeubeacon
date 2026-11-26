@@ -75,11 +75,12 @@ export function UserDashboard({
     }>
   >([]);
 
+  const isSuspended = user.status === 'suspended';
   const isStarter = user.plan === 'starter';
   const enabledPlatforms = ALL_PLATFORM_IDS.slice(0, Math.max(1, Math.min(8, user.llmsCount)));
   const competitorLocked = isStarter;
   const citationsLocked = isStarter;
-  const exportsLocked = isStarter;
+  const exportsLocked = isStarter || isSuspended;
 
   const series = VISIBILITY_TREND_SERIES[selectedPlatform] ?? VISIBILITY_TREND_SERIES.all;
   const latestVis = series[series.length - 1];
@@ -132,6 +133,10 @@ export function UserDashboard({
   };
 
   const handleRunLiveAudit = async () => {
+    if (isSuspended) {
+      setExportNotice('Workspace is currently suspended. Contact the platform administrator.');
+      return;
+    }
     if (!isSupabaseConfigured() || isAdminImpersonation) {
       setExportNotice(
         `Sample crawl preview refreshed for ${user.domain}. Connect Supabase to inspect live HTTPS HTML/robots.txt checks.`
@@ -341,6 +346,16 @@ export function UserDashboard({
             )}
           </div>
         </div>
+
+        {isSuspended && (
+          <div className="rounded-lg bg-red-950/60 border border-red-700/50 px-4 py-3 text-xs text-red-200 flex items-center gap-2">
+            <Lock className="w-4 h-4 text-red-400 shrink-0" />
+            <span>
+              This workspace is currently <strong>suspended</strong>. Reports, exports, and live
+              scans are disabled until reactivated by an administrator.
+            </span>
+          </div>
+        )}
 
         {exportNotice && (
           <div className="rounded-lg bg-teal-950/60 border border-teal-700/50 px-4 py-2.5 text-xs text-teal-200 flex items-center gap-2">

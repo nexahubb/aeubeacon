@@ -18,23 +18,32 @@ import {
   Download,
   RefreshCw,
   Database,
+  Lock,
+  UserCheck,
+  UserMinus,
+  Smartphone,
 } from 'lucide-react';
-import { subscribeToAdminRealtime } from '../lib/supabaseApi';
+import {
+  enrollOwnerTotpMfa,
+  subscribeToAdminRealtime,
+  verifyOwnerTotpChallenge,
+} from '../lib/supabaseApi';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import type {
   AdminOverviewData,
+  AdminSessionUser,
   ManagedUser,
   PlanTier,
   SiteConfig,
 } from '../types/admin';
 
 interface AdminDashboardProps {
-  token: string;
+  sessionUser: AdminSessionUser;
   onEnterUserDashboard: (user: ManagedUser) => void;
   onViewPublicSite: () => void;
   onLockSession: () => void;
   onConfigUpdated: (config: SiteConfig) => void;
-  onSessionUpdated: (token: string, email: string) => void;
+  onSessionUpdated: (user: AdminSessionUser) => void;
 }
 
 type AdminTab = 'users' | 'analytics' | 'config' | 'access' | 'leads' | 'audit';
@@ -77,7 +86,7 @@ interface EditableUserDraft {
 }
 
 export function AdminDashboard({
-  token,
+  sessionUser,
   onEnterUserDashboard,
   onViewPublicSite,
   onLockSession,
@@ -94,8 +103,9 @@ export function AdminDashboard({
   const [userDrafts, setUserDrafts] = useState<Record<string, EditableUserDraft>>({});
   const [savingUserId, setSavingUserId] = useState<string | null>(null);
   const [enteringUserId, setEnteringUserId] = useState<string | null>(null);
+  const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
 
-  // Create user form
+  // Create customer form
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -108,34 +118,63 @@ export function AdminDashboard({
   const [configDraft, setConfigDraft] = useState<SiteConfig | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
 
-  // Admin email management form
-  const [adminEmailInput, setAdminEmailInput] = useState('');
-  const [adminEmailAction, setAdminEmailAction] = useState<'add' | 'replace'>('add');
-  const [adminPasscodeConfirm, setAdminPasscodeConfirm] = useState('');
-  const [updatingAdminEmail, setUpdatingAdminEmail] = useState(false);
+  // Role & OWNER access management
+  const [appointEmailInput, setAppointEmailInput] = useState('');
+  const [appointSubmitting, setAppointSubmitting] = useState(false);
+  const [ownerEmailInput, setOwnerEmailInput] = useState('');
+  const [updatingOwnerEmail, setUpdatingOwnerEmail] = useState(false);
+  const [updatingMfaSetting, setUpdatingMfaSetting] = useState(false);
 
-  const hydrateOverview = useCallback((overview: AdminOverviewData) => {
-    setData(overview);
-    setConfigDraft(overview.siteConfig);
-    const drafts: Record<string, EditableUserDraft> = {};
-    for (const u of overview.users) {
-      drafts[u.id] = {
-        plan: u.plan,
-        status: u.status,
-        promptsPerWeekLimit: u.promptsPerWeekLimit,
-        auditPagesLimit: u.auditPagesLimit,
-        llmsCount: u.llmsCount,
-      };
-    }
-    setUserDrafts(drafts);
+  // Supabase TOTP MFA Enrollment UI state
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [mfaQrSvg, setMfaQrSvg] = useState<string | null>(null);
+  const [mfaSecret, setMfaSecret] = useState<string | null>(null);
+  const [mfaCodeInput, setMfaCodeInput] = useState('');
+  const [enrollingMfa, setEnrollingMfa] = useState(false);
+
+  // Sensitive-action reauthentication modal
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [reauthPasscode, setReauthPasscode] = useState('');
+  const [reauthSubmitting, setReauthSubmitting] = useState(false);
+  const [reauthError, setReauthError] = useState('');
+
+  const activeSession = data?.currentUser ?? sessionUser;
+  const isOwner = activeSession.isOwner || activeSession.role === 'OWNER';
+
+  const showNotice = useCallback((msg: string) => {
+    setFeedback(msg);
+    window.setTimeout(() => setFeedback(''), 4000);
   }, []);
+
+  const hydrateOverview = useCallback(
+    (overview: AdminOverviewData) => {
+      setData(overview);
+      setConfigDraft(overview.siteConfig);
+      if (overview.currentUser) {
+        onSessionUpdated(overview.currentUser);
+      }
+      const drafts: Record<string, EditableUserDraft> = {};
+      for (const u of overview.users) {
+        drafts[u.id] = {
+          plan: u.plan,
+          status: u.status,
+          promptsPerWeekLimit: u.promptsPerWeekLimit,
+          auditPagesLimit: u.auditPagesLimit,
+          llmsCount: u.llmsCount,
+        };
+      }
+      setUserDrafts(drafts);
+    },
+    [onSessionUpdated]
+  );
 
   const fetchOverview = useCallback(async () => {
     setLoading(true);
     setErrorMsg('');
     try {
       const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
       if (res.status === 401) {
         onLockSession();
@@ -143,19 +182,19 @@ export function AdminDashboard({
       }
       const json = (await res.json()) as AdminOverviewData & { error?: string };
       if (!res.ok) {
-        setErrorMsg(json.error || 'Failed to load admin overview.');
+        setErrorMsg(json.error || 'Failed to load console overview.');
         return;
       }
       hydrateOverview(json);
     } catch {
-      setErrorMsg('Unable to communicate with admin server.');
+      setErrorMsg('Unable to communicate with console server.');
     } finally {
       setLoading(false);
     }
-  }, [token, hydrateOverview, onLockSession]);
+  }, [hydrateOverview, onLockSession]);
 
   useEffect(() => {
-    fetchOverview();
+    void fetchOverview();
   }, [fetchOverview]);
 
   useEffect(() => {
@@ -166,19 +205,65 @@ export function AdminDashboard({
     return unsubscribe;
   }, [data?.supabaseConnected, fetchOverview]);
 
+  const handleApiJsonError = (status: number, json: { error?: string; code?: string }, fallback: string) => {
+    if (status === 401) {
+      onLockSession();
+      return true;
+    }
+    if (json.code === 'REAUTH_REQUIRED') {
+      setReauthError('');
+      setReauthPasscode('');
+      setReauthOpen(true);
+      setErrorMsg('Re-verification required before performing sensitive OWNER changes.');
+      return true;
+    }
+    setErrorMsg(json.error || fallback);
+    return false;
+  };
+
+  const handleConfirmReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReauthError('');
+    setReauthSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/reauth', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ passcode: reauthPasscode }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setReauthError(json.error || 'Passcode verification failed.');
+        return;
+      }
+      setReauthOpen(false);
+      setReauthPasscode('');
+      setErrorMsg('');
+      await fetchOverview();
+      showNotice('Identity re-verified for 10 minutes. You can now submit your action.');
+    } catch {
+      setReauthError('Network error during verification.');
+    } finally {
+      setReauthSubmitting(false);
+    }
+  };
+
   const handleClearAnalytics = async () => {
+    if (!isOwner) return;
     setErrorMsg('');
     try {
       const res = await fetch('/api/admin/analytics/clear', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
+      const json = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
       if (!res.ok) {
-        setErrorMsg('Could not reset analytics counter.');
+        handleApiJsonError(res.status, json, 'Could not reset analytics counter.');
         return;
       }
       await fetchOverview();
@@ -204,7 +289,10 @@ export function AdminDashboard({
       ['Signups Started', String(summary.signupsStarted)],
       ['Signups Completed', String(summary.signupsCompleted)],
       ['Signup Conversion %', `${summary.signupConversionPct}%`],
-      ['Average Load Speed (LCP ms)', summary.avgLoadSpeedMs !== null ? String(summary.avgLoadSpeedMs) : 'N/A'],
+      [
+        'Average Load Speed (LCP ms)',
+        summary.avgLoadSpeedMs !== null ? String(summary.avgLoadSpeedMs) : 'N/A',
+      ],
     ];
     const csv = rows.map((r) => r.map((v) => `"${v.replace(/"/g, '""')}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -217,12 +305,8 @@ export function AdminDashboard({
     showNotice('Downloaded plain-language Site Analytics CSV.');
   };
 
-  const showNotice = (msg: string) => {
-    setFeedback(msg);
-    window.setTimeout(() => setFeedback(''), 3500);
-  };
-
   const handlePlanChangeInDraft = (userId: string, nextPlan: PlanTier) => {
+    if (!isOwner) return;
     const defaults: Record<PlanTier, { prompts: number; pages: number; llms: number }> = {
       starter: { prompts: 5, pages: 15, llms: 2 },
       growth: { prompts: 1400, pages: 500, llms: 8 },
@@ -250,23 +334,20 @@ export function AdminDashboard({
     try {
       const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify(draft),
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as { user?: ManagedUser; error?: string };
+      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
       if (!res.ok || !json.user) {
-        setErrorMsg(json.error || 'Failed to save workspace changes.');
+        handleApiJsonError(res.status, json, 'Failed to save workspace changes.');
         return;
       }
       await fetchOverview();
-      showNotice(`Updated ${json.user.email} (${json.user.plan}).`);
+      showNotice(`Updated ${json.user.email} (${json.user.plan}, ${json.user.status}).`);
     } catch {
       setErrorMsg('Network error saving workspace updates.');
     } finally {
@@ -275,38 +356,38 @@ export function AdminDashboard({
   };
 
   const handleDeleteUser = async (user: ManagedUser) => {
+    if (!isOwner || user.isOwner) return;
     setErrorMsg('');
     try {
       const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as { error?: string };
+      const json = (await res.json()) as { error?: string; code?: string };
       if (!res.ok) {
-        setErrorMsg(json.error || 'Unable to remove workspace.');
+        handleApiJsonError(res.status, json, 'Unable to remove workspace.');
         return;
       }
       await fetchOverview();
-      showNotice(`Removed workspace ${user.email}.`);
+      showNotice(`Removed account ${user.email}.`);
     } catch {
-      setErrorMsg('Network error removing workspace.');
+      setErrorMsg('Network error removing account.');
     }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOwner) return;
     setErrorMsg('');
     setCreatingUser(true);
     try {
       const res = await fetch('/api/admin/users', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify({
           name: newName,
@@ -316,13 +397,9 @@ export function AdminDashboard({
           plan: newPlan,
         }),
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as { user?: ManagedUser; error?: string };
+      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
       if (!res.ok || !json.user) {
-        setErrorMsg(json.error || 'Failed to create workspace.');
+        handleApiJsonError(res.status, json, 'Failed to create workspace.');
         return;
       }
       setNewName('');
@@ -346,19 +423,16 @@ export function AdminDashboard({
     try {
       const res = await fetch('/api/admin/impersonate', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify({ userId }),
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as { user?: ManagedUser; error?: string };
+      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
       if (!res.ok || !json.user) {
-        setErrorMsg(json.error || 'Could not enter user workspace.');
+        handleApiJsonError(res.status, json, 'Could not enter user workspace.');
         return;
       }
       onEnterUserDashboard(json.user);
@@ -369,27 +443,176 @@ export function AdminDashboard({
     }
   };
 
+  const handleToggleAdminRole = async (
+    target: { id?: string; email: string; nextRole: 'ADMIN' | 'CUSTOMER' }
+  ) => {
+    if (!isOwner) return;
+    setErrorMsg('');
+    setUpdatingRoleId(target.id || target.email);
+    try {
+      const res = await fetch('/api/admin/roles', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          userId: target.id,
+          email: target.email,
+          role: target.nextRole,
+        }),
+      });
+      const json = (await res.json()) as { email?: string; role?: string; error?: string; code?: string };
+      if (!res.ok) {
+        handleApiJsonError(res.status, json, 'Could not update administrator role.');
+        return;
+      }
+      setAppointEmailInput('');
+      await fetchOverview();
+      showNotice(
+        target.nextRole === 'ADMIN'
+          ? `Appointed ${target.email} as Administrator.`
+          : `Removed Administrator privileges from ${target.email}.`
+      );
+    } catch {
+      setErrorMsg('Network error updating administrator privileges.');
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
+  const handleAppointByEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isOwner || !appointEmailInput.trim()) return;
+    setAppointSubmitting(true);
+    await handleToggleAdminRole({
+      email: appointEmailInput.trim().toLowerCase(),
+      nextRole: 'ADMIN',
+    });
+    setAppointSubmitting(false);
+  };
+
+  const handleUpdateOwnerEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isOwner) return;
+    setErrorMsg('');
+    setUpdatingOwnerEmail(true);
+    try {
+      const res = await fetch('/api/admin/owner-email', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ email: ownerEmailInput.trim().toLowerCase() }),
+      });
+      const json = (await res.json()) as {
+        activeEmail?: string;
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        handleApiJsonError(res.status, json, 'Could not update OWNER email.');
+        return;
+      }
+      setOwnerEmailInput('');
+      await fetchOverview();
+      showNotice(`Updated primary OWNER email to ${json.activeEmail}.`);
+    } catch {
+      setErrorMsg('Network error updating OWNER email.');
+    } finally {
+      setUpdatingOwnerEmail(false);
+    }
+  };
+
+  const handleToggleOwnerMfaRequirement = async (nextVal: boolean) => {
+    if (!isOwner) return;
+    setUpdatingMfaSetting(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/admin/security-settings', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ requireOwnerMfa: nextVal }),
+      });
+      const json = (await res.json()) as { requireOwnerMfa?: boolean; error?: string; code?: string };
+      if (!res.ok) {
+        handleApiJsonError(res.status, json, 'Unable to update MFA requirement.');
+        return;
+      }
+      await fetchOverview();
+      showNotice(`OWNER MFA enforcement set to ${nextVal ? 'Required' : 'Optional'}.`);
+    } catch {
+      setErrorMsg('Network error updating security setting.');
+    } finally {
+      setUpdatingMfaSetting(false);
+    }
+  };
+
+  const handleStartMfaEnrollment = async () => {
+    setEnrollingMfa(true);
+    setErrorMsg('');
+    try {
+      const res = await enrollOwnerTotpMfa();
+      setMfaFactorId(res.id);
+      setMfaQrSvg(res.totp?.qr_code ?? null);
+      setMfaSecret(res.totp?.secret ?? null);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Sign into Supabase Auth first to enroll TOTP MFA.'
+      );
+    } finally {
+      setEnrollingMfa(false);
+    }
+  };
+
+  const handleVerifyMfaEnrollment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaFactorId) return;
+    setEnrollingMfa(true);
+    setErrorMsg('');
+    try {
+      await verifyOwnerTotpChallenge(mfaFactorId, mfaCodeInput.trim());
+      setMfaFactorId(null);
+      setMfaQrSvg(null);
+      setMfaSecret(null);
+      setMfaCodeInput('');
+      showNotice('Authenticator MFA verified and bound to OWNER account.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid 6-digit MFA code.');
+    } finally {
+      setEnrollingMfa(false);
+    }
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!configDraft) return;
+    if (!isOwner || !configDraft) return;
     setSavingConfig(true);
     setErrorMsg('');
     try {
       const res = await fetch('/api/admin/config', {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify(configDraft),
       });
-      if (res.status === 401) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as { siteConfig?: SiteConfig; error?: string };
+      const json = (await res.json()) as {
+        siteConfig?: SiteConfig;
+        error?: string;
+        code?: string;
+      };
       if (!res.ok || !json.siteConfig) {
-        setErrorMsg(json.error || 'Failed to update platform configuration.');
+        handleApiJsonError(res.status, json, 'Failed to update platform configuration.');
         return;
       }
       onConfigUpdated(json.siteConfig);
@@ -402,88 +625,8 @@ export function AdminDashboard({
     }
   };
 
-  const handleAdminEmailMutation = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg('');
-    setUpdatingAdminEmail(true);
-    try {
-      const res = await fetch('/api/admin/emails', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          action: adminEmailAction,
-          email: adminEmailInput.trim().toLowerCase(),
-          currentPasscode: adminPasscodeConfirm,
-        }),
-      });
-      if (res.status === 401 && !adminPasscodeConfirm) {
-        onLockSession();
-        return;
-      }
-      const json = (await res.json()) as {
-        adminEmails?: string[];
-        token?: string;
-        activeEmail?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        setErrorMsg(json.error || 'Could not update authorized admin email.');
-        return;
-      }
-      setAdminEmailInput('');
-      setAdminPasscodeConfirm('');
-      if (json.token && json.activeEmail) {
-        onSessionUpdated(json.token, json.activeEmail);
-      }
-      await fetchOverview();
-      showNotice(
-        adminEmailAction === 'replace'
-          ? 'Primary administrator email replaced.'
-          : 'Authorized administrator email added.'
-      );
-    } catch {
-      setErrorMsg('Network error updating administrator emails.');
-    } finally {
-      setUpdatingAdminEmail(false);
-    }
-  };
-
-  const handleRemoveSecondaryAdmin = async (targetEmail: string) => {
-    if (!adminPasscodeConfirm) {
-      setErrorMsg('Enter your administrator passcode below before removing an admin email.');
-      return;
-    }
-    setErrorMsg('');
-    try {
-      const res = await fetch('/api/admin/emails', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          action: 'remove',
-          email: targetEmail,
-          currentPasscode: adminPasscodeConfirm,
-        }),
-      });
-      const json = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        setErrorMsg(json.error || 'Could not remove admin email.');
-        return;
-      }
-      await fetchOverview();
-      showNotice(`Removed ${targetEmail} from authorized admin list.`);
-    } catch {
-      setErrorMsg('Network error removing admin email.');
-    }
-  };
-
   const users = data?.users ?? [];
-  const ownerAccount = users.find((u) => u.isOwner) ?? users[0];
+  const ownerAccount = users.find((u) => u.isOwner || u.role === 'OWNER');
   const paidAccounts = users.filter((u) => u.plan !== 'starter' && u.status === 'active').length;
   const totalWeeklyPrompts = users.reduce(
     (acc, u) => (u.status === 'active' ? acc + u.promptsPerWeekLimit : acc),
@@ -496,26 +639,53 @@ export function AdminDashboard({
         {/* Console Header */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-slate-800">
           <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-teal-400">
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>Owner Master Control</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border ${
+                  isOwner
+                    ? 'bg-teal-950/60 text-teal-300 border-teal-700/50'
+                    : 'bg-blue-950/60 text-blue-300 border-blue-700/50'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>{isOwner ? 'OWNER Master Control' : 'ADMIN Operational Console'}</span>
+              </span>
               {data && (
                 <span className="font-mono text-slate-400 font-normal truncate">
                   ({data.assignedEmail})
                 </span>
               )}
+              {isOwner && activeSession.mfaVerified && (
+                <span className="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-700/50 text-[11px]">
+                  MFA Verified
+                </span>
+              )}
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
-              AEOBeacon Administrator Console
+              AEOBeacon Governance Console
             </h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Absolute platform authority: manage workspaces, tune Starter &amp; paid quotas, manage
-              admin emails, review leads, and enter any account as a user.
+              {isOwner
+                ? 'Full OWNER authority: appoint or remove administrators, control plans and pricing, inspect every customer, enforce MFA, and manage global platform settings.'
+                : 'Administrator operational access: inspect customer analytics, leads, audit logs, and suspend non-owner customer workspaces. Plan pricing and role appointments remain OWNER-only.'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {ownerAccount && (
+            {isOwner && !activeSession.reauthValid && (
+              <button
+                type="button"
+                onClick={() => {
+                  setReauthError('');
+                  setReauthOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-200 bg-amber-950/50 hover:bg-amber-900/50 border border-amber-700/50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Verify Passcode</span>
+              </button>
+            )}
+            {ownerAccount && isOwner && (
               <button
                 type="button"
                 onClick={() => handleEnterAsUser(ownerAccount.id)}
@@ -562,11 +732,14 @@ export function AdminDashboard({
         {/* KPI Row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
-            <div className="text-xs text-slate-400">Managed Workspaces</div>
+            <div className="text-xs text-slate-400">Managed Accounts</div>
             <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">
               {users.length}
             </div>
-            <div className="text-[11px] text-teal-400 mt-0.5">Full owner override enabled</div>
+            <div className="text-[11px] text-teal-400 mt-0.5">
+              {data?.adminsList.length ?? 1} Owner/Admin ·{' '}
+              {users.filter((u) => u.role === 'CUSTOMER').length} Customers
+            </div>
           </div>
           <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
             <div className="text-xs text-slate-400">Active Paid Plans</div>
@@ -599,7 +772,7 @@ export function AdminDashboard({
             { id: 'users' as const, label: 'Workspaces & Users', icon: Users },
             { id: 'analytics' as const, label: 'Site Analytics', icon: BarChart3 },
             { id: 'config' as const, label: 'Plans & Banner', icon: Sliders },
-            { id: 'access' as const, label: 'Admin Emails', icon: KeyRound },
+            { id: 'access' as const, label: 'Roles, Admins & MFA', icon: KeyRound },
             { id: 'leads' as const, label: `Site Leads (${data?.leads.length ?? 0})`, icon: Activity },
             { id: 'audit' as const, label: 'Audit Log', icon: FileText },
           ].map((tab) => {
@@ -626,7 +799,7 @@ export function AdminDashboard({
         {loading ? (
           <div className="py-16 flex items-center justify-center gap-3 text-sm text-slate-400">
             <Loader2 className="w-5 h-5 animate-spin text-blue-400" />
-            <span>Loading administrator console...</span>
+            <span>Loading governance console...</span>
           </div>
         ) : (
           <>
@@ -636,31 +809,33 @@ export function AdminDashboard({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="font-display text-lg font-bold text-white">
-                      Workspace &amp; Quota Control
+                      Workspace, Quota &amp; Account Control
                     </h2>
                     <p className="text-xs text-slate-400">
-                      Override any account&apos;s plan tier, weekly prompt quota, audit page
-                      allowance, or LLM coverage—or click &quot;Enter as User&quot; to inspect
-                      their exact dashboard.
+                      {isOwner
+                        ? 'Create customers, appoint or remove Administrators, edit plan limits, suspend accounts, or inspect any workspace.'
+                        : 'Inspect customer workspaces or suspend non-owner customer accounts. Plan billing, deletions, and role appointments require OWNER authority.'}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateForm((v) => !v)}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#111A36] hover:bg-[#1A264B] border border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start"
-                  >
-                    <UserPlus className="w-3.5 h-3.5 text-teal-400" />
-                    <span>{showCreateForm ? 'Close Form' : 'Create Workspace'}</span>
-                  </button>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateForm((v) => !v)}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#111A36] hover:bg-[#1A264B] border border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 text-teal-400" />
+                      <span>{showCreateForm ? 'Close Form' : 'Create Customer'}</span>
+                    </button>
+                  )}
                 </div>
 
-                {showCreateForm && (
+                {showCreateForm && isOwner && (
                   <form
                     onSubmit={handleCreateUser}
                     className="rounded-xl bg-[#0B1224] border border-blue-500/40 p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
                   >
                     <div className="space-y-1">
-                      <label className="text-[11px] text-slate-400">Owner / Contact Name</label>
+                      <label className="text-[11px] text-slate-400">Customer Name</label>
                       <input
                         type="text"
                         required
@@ -726,16 +901,16 @@ export function AdminDashboard({
                 )}
 
                 <div className="rounded-xl bg-[#0B1224] border border-slate-800 overflow-x-auto">
-                  <table className="w-full text-left border-collapse min-w-[880px]">
+                  <table className="w-full text-left border-collapse min-w-[960px]">
                     <thead>
                       <tr className="border-b border-slate-800 text-[11px] font-semibold text-slate-400">
-                        <th className="py-3 px-4">Workspace &amp; User</th>
+                        <th className="py-3 px-4">Workspace &amp; Role</th>
                         <th className="py-3 px-3">Plan Tier</th>
                         <th className="py-3 px-3">Prompts / Wk</th>
                         <th className="py-3 px-3">Audit Pages</th>
                         <th className="py-3 px-3">LLMs</th>
                         <th className="py-3 px-3">Status</th>
-                        <th className="py-3 px-4 text-right">Owner Actions</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/80 text-xs">
@@ -754,16 +929,24 @@ export function AdminDashboard({
                           draft.auditPagesLimit !== u.auditPagesLimit ||
                           draft.llmsCount !== u.llmsCount;
 
+                        const isProtectedFromAdmin = (u.isOwner || u.role === 'ADMIN') && !isOwner;
+
                         return (
                           <tr key={u.id} className="hover:bg-[#0E1730]/60 transition-colors">
                             <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span className="font-semibold text-white">{u.company}</span>
-                                {u.isOwner && (
-                                  <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-blue-600/20 text-blue-300 border border-blue-500/40 rounded">
-                                    Owner
-                                  </span>
-                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                    u.role === 'OWNER' || u.isOwner
+                                      ? 'bg-teal-500/15 text-teal-300 border-teal-500/40'
+                                      : u.role === 'ADMIN'
+                                      ? 'bg-blue-600/20 text-blue-300 border-blue-500/40'
+                                      : 'bg-slate-800 text-slate-300 border-slate-700'
+                                  }`}
+                                >
+                                  {u.isOwner ? 'OWNER' : u.role}
+                                </span>
                               </div>
                               <div className="text-[11px] text-slate-400 mt-0.5">
                                 {u.name} · <span className="font-mono text-slate-300">{u.email}</span>
@@ -776,11 +959,12 @@ export function AdminDashboard({
                             <td className="py-3.5 px-3">
                               <select
                                 aria-label={`Plan for ${u.email}`}
+                                disabled={!isOwner}
                                 value={draft.plan}
                                 onChange={(e) =>
                                   handlePlanChangeInDraft(u.id, e.target.value as PlanTier)
                                 }
-                                className="px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded-md text-white"
+                                className="px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded-md text-white disabled:opacity-60"
                               >
                                 <option value="starter">Starter</option>
                                 <option value="growth">Growth</option>
@@ -794,6 +978,7 @@ export function AdminDashboard({
                                 type="number"
                                 min={1}
                                 max={100000}
+                                disabled={!isOwner}
                                 aria-label={`Prompts per week for ${u.email}`}
                                 value={draft.promptsPerWeekLimit}
                                 onChange={(e) =>
@@ -805,7 +990,7 @@ export function AdminDashboard({
                                     },
                                   }))
                                 }
-                                className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white"
+                                className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white disabled:opacity-60"
                               />
                             </td>
 
@@ -814,6 +999,7 @@ export function AdminDashboard({
                                 type="number"
                                 min={1}
                                 max={100000}
+                                disabled={!isOwner}
                                 aria-label={`Audit pages for ${u.email}`}
                                 value={draft.auditPagesLimit}
                                 onChange={(e) =>
@@ -825,7 +1011,7 @@ export function AdminDashboard({
                                     },
                                   }))
                                 }
-                                className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white"
+                                className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white disabled:opacity-60"
                               />
                             </td>
 
@@ -834,6 +1020,7 @@ export function AdminDashboard({
                                 type="number"
                                 min={1}
                                 max={8}
+                                disabled={!isOwner}
                                 aria-label={`LLM count for ${u.email}`}
                                 value={draft.llmsCount}
                                 onChange={(e) =>
@@ -845,14 +1032,14 @@ export function AdminDashboard({
                                     },
                                   }))
                                 }
-                                className="w-16 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white"
+                                className="w-16 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#060B19] border border-slate-700 rounded-md text-white disabled:opacity-60"
                               />
                             </td>
 
                             <td className="py-3.5 px-3">
                               <select
                                 aria-label={`Status for ${u.email}`}
-                                disabled={Boolean(u.isOwner)}
+                                disabled={Boolean(u.isOwner) || isProtectedFromAdmin}
                                 value={draft.status}
                                 onChange={(e) =>
                                   setUserDrafts((prev) => ({
@@ -872,7 +1059,7 @@ export function AdminDashboard({
 
                             <td className="py-3.5 px-4 text-right">
                               <div className="inline-flex items-center justify-end gap-2">
-                                {dirty && (
+                                {dirty && !isProtectedFromAdmin && (
                                   <button
                                     type="button"
                                     onClick={() => handleSaveUser(u.id)}
@@ -882,18 +1069,53 @@ export function AdminDashboard({
                                     {savingUserId === u.id ? 'Saving...' : 'Save'}
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleEnterAsUser(u.id)}
-                                  disabled={enteringUserId === u.id}
-                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-blue-600/20 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                                >
-                                  <span>
-                                    {enteringUserId === u.id ? 'Opening...' : 'Enter as User'}
-                                  </span>
-                                  <ArrowRight className="w-3 h-3" />
-                                </button>
-                                {!u.isOwner && (
+
+                                {isOwner && !u.isOwner && (
+                                  <button
+                                    type="button"
+                                    disabled={updatingRoleId === u.id}
+                                    onClick={() =>
+                                      handleToggleAdminRole({
+                                        id: u.id,
+                                        email: u.email,
+                                        nextRole: u.role === 'ADMIN' ? 'CUSTOMER' : 'ADMIN',
+                                      })
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
+                                      u.role === 'ADMIN'
+                                        ? 'bg-amber-950/40 text-amber-200 border-amber-700/50 hover:bg-amber-900/50'
+                                        : 'bg-[#060B19] text-slate-200 border-slate-700 hover:border-blue-500/50'
+                                    }`}
+                                  >
+                                    {u.role === 'ADMIN' ? (
+                                      <>
+                                        <UserMinus className="w-3 h-3" />
+                                        <span>Remove Admin</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <UserCheck className="w-3 h-3 text-teal-400" />
+                                        <span>Make Admin</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+
+                                {(!u.isOwner || isOwner) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEnterAsUser(u.id)}
+                                    disabled={enteringUserId === u.id}
+                                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-blue-600/20 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    <span>
+                                      {enteringUserId === u.id ? 'Opening...' : 'Enter as User'}
+                                    </span>
+                                    <ArrowRight className="w-3 h-3" />
+                                  </button>
+                                )}
+
+                                {isOwner && !u.isOwner && (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteUser(u)}
@@ -917,7 +1139,6 @@ export function AdminDashboard({
             {/* Tab 2: Automatic Plain-Language Site Analytics */}
             {activeTab === 'analytics' && data?.analyticsSummary && (
               <div className="space-y-6">
-                {/* Header & Maintenance Strip */}
                 <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -935,7 +1156,7 @@ export function AdminDashboard({
                         <span>
                           {data.supabaseConnected
                             ? 'Synced to Supabase PostgreSQL'
-                            : 'Auto Local Store (Ready for Supabase)'}
+                            : 'In-Memory Preview (Connect Supabase for Persistence)'}
                         </span>
                       </span>
                     </div>
@@ -963,14 +1184,16 @@ export function AdminDashboard({
                       <Download className="w-3.5 h-3.5" />
                       <span>Export CSV</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleClearAnalytics}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 hover:text-red-300 bg-[#060B19] border border-slate-700 rounded-lg cursor-pointer whitespace-nowrap"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Reset Counters</span>
-                    </button>
+                    {isOwner && (
+                      <button
+                        type="button"
+                        onClick={handleClearAnalytics}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 hover:text-red-300 bg-[#060B19] border border-slate-700 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Reset Counters</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1185,7 +1408,8 @@ export function AdminDashboard({
                     </table>
                   ) : (
                     <div className="p-6 text-center text-xs text-slate-400">
-                      No recent interactions recorded yet. Open the public site or click any CTA to see live tracking appear here.
+                      No recent interactions recorded yet. Open the public site or click any CTA to
+                      see live tracking appear here.
                     </div>
                   )}
                 </div>
@@ -1198,20 +1422,28 @@ export function AdminDashboard({
                 onSubmit={handleSaveConfig}
                 className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-6 max-w-3xl"
               >
-                <div>
-                  <h2 className="font-display text-lg font-bold text-white">
-                    Global Plan Caps &amp; Announcement Banner
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Changes here update live pricing &amp; allowance displays across the public
-                    landing page immediately.
-                  </p>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-white">
+                      Global Plan Caps &amp; Announcement Banner
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Changes here update live pricing &amp; allowance displays across the public
+                      landing page immediately. Only the OWNER can modify global pricing and limits.
+                    </p>
+                  </div>
+                  {!isOwner && (
+                    <span className="px-2.5 py-1 text-[11px] font-semibold bg-amber-950/60 text-amber-300 border border-amber-700/50 rounded-md whitespace-nowrap">
+                      OWNER Read-Only Lock
+                    </span>
+                  )}
                 </div>
 
                 <div className="space-y-3 pt-2 border-t border-slate-800">
                   <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-white cursor-pointer">
                     <input
                       type="checkbox"
+                      disabled={!isOwner}
                       checked={configDraft.announcementEnabled}
                       onChange={(e) =>
                         setConfigDraft({ ...configDraft, announcementEnabled: e.target.checked })
@@ -1222,11 +1454,12 @@ export function AdminDashboard({
                   </label>
                   <input
                     type="text"
+                    disabled={!isOwner}
                     value={configDraft.announcementText}
                     onChange={(e) =>
                       setConfigDraft({ ...configDraft, announcementText: e.target.value })
                     }
-                    className="w-full px-3.5 py-2.5 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                    className="w-full px-3.5 py-2.5 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                   />
                 </div>
 
@@ -1237,6 +1470,7 @@ export function AdminDashboard({
                       type="number"
                       min={1}
                       max={500}
+                      disabled={!isOwner}
                       value={configDraft.starterPromptsPerWeek}
                       onChange={(e) =>
                         setConfigDraft({
@@ -1244,7 +1478,7 @@ export function AdminDashboard({
                           starterPromptsPerWeek: Number(e.target.value) || 1,
                         })
                       }
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                     />
                   </div>
                   <div className="space-y-1">
@@ -1253,6 +1487,7 @@ export function AdminDashboard({
                       type="number"
                       min={1}
                       max={8}
+                      disabled={!isOwner}
                       value={configDraft.starterLlmsCount}
                       onChange={(e) =>
                         setConfigDraft({
@@ -1260,7 +1495,7 @@ export function AdminDashboard({
                           starterLlmsCount: Math.min(8, Math.max(1, Number(e.target.value) || 1)),
                         })
                       }
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                     />
                   </div>
                   <div className="space-y-1">
@@ -1269,6 +1504,7 @@ export function AdminDashboard({
                       type="number"
                       min={1}
                       max={500}
+                      disabled={!isOwner}
                       value={configDraft.starterAuditPages}
                       onChange={(e) =>
                         setConfigDraft({
@@ -1276,7 +1512,7 @@ export function AdminDashboard({
                           starterAuditPages: Number(e.target.value) || 1,
                         })
                       }
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                     />
                   </div>
                 </div>
@@ -1288,6 +1524,7 @@ export function AdminDashboard({
                       type="number"
                       min={1}
                       max={999}
+                      disabled={!isOwner}
                       value={configDraft.growthAnnualPrice}
                       onChange={(e) =>
                         setConfigDraft({
@@ -1295,7 +1532,7 @@ export function AdminDashboard({
                           growthAnnualPrice: Number(e.target.value) || 1,
                         })
                       }
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                     />
                   </div>
                   <div className="space-y-1">
@@ -1306,6 +1543,7 @@ export function AdminDashboard({
                       type="number"
                       min={1}
                       max={2999}
+                      disabled={!isOwner}
                       value={configDraft.agencyAnnualPrice}
                       onChange={(e) =>
                         setConfigDraft({
@@ -1313,148 +1551,269 @@ export function AdminDashboard({
                           agencyAnnualPrice: Number(e.target.value) || 1,
                         })
                       }
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white disabled:opacity-60"
                     />
                   </div>
                 </div>
 
-                <div className="pt-2">
-                  <button
-                    type="submit"
-                    disabled={savingConfig}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
-                  >
-                    {savingConfig ? 'Saving Configuration...' : 'Save Global Configuration'}
-                  </button>
-                </div>
+                {isOwner && (
+                  <div className="pt-2">
+                    <button
+                      type="submit"
+                      disabled={savingConfig}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
+                    >
+                      {savingConfig ? 'Saving Configuration...' : 'Save Global Configuration'}
+                    </button>
+                  </div>
+                )}
               </form>
             )}
 
-            {/* Tab 3: Admin Email Access Control */}
+            {/* Tab 4: Role Governance, Admins & OWNER MFA */}
             {activeTab === 'access' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Appointed OWNER & ADMIN list */}
                 <div className="lg:col-span-6 rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-4">
                   <div>
                     <h2 className="font-display text-lg font-bold text-white">
-                      Authorized Administrator Emails
+                      OWNER &amp; Appointed Administrators
                     </h2>
                     <p className="text-xs text-slate-400 mt-1">
-                      Only these addresses can sign in with the administrator passcode. Enter your
-                      current passcode to remove secondary admins.
+                      Only the single immutable OWNER can appoint or remove ADMIN privileges. ADMINs
+                      cannot promote themselves, change ownership, or alter billing.
                     </p>
                   </div>
 
                   <div className="space-y-2.5">
-                    {(data?.adminEmails ?? []).map((adminMail, idx) => (
+                    {(data?.adminsList ?? []).map((entry) => (
                       <div
-                        key={adminMail}
+                        key={entry.id}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#060B19] border border-slate-800 px-4 py-3 text-xs"
                       >
-                        <div className="min-w-0">
-                          <span className="font-mono text-white break-all">{adminMail}</span>
-                          {idx === 0 && (
-                            <span className="ml-2 text-[11px] font-semibold text-teal-400">
-                              Primary Owner
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-white break-all">{entry.email}</span>
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                entry.role === 'OWNER'
+                                  ? 'bg-teal-500/15 text-teal-300 border-teal-500/40'
+                                  : 'bg-blue-600/20 text-blue-300 border-blue-500/40'
+                              }`}
+                            >
+                              {entry.role}
                             </span>
-                          )}
+                          </div>
+                          <div className="text-[11px] text-slate-400">{entry.name}</div>
                         </div>
-                        {adminMail !== data?.assignedEmail && (
+
+                        {entry.role === 'OWNER' ? (
+                          <span className="text-[11px] font-medium text-slate-400">
+                            Immutable Owner
+                          </span>
+                        ) : isOwner ? (
                           <button
                             type="button"
-                            onClick={() => handleRemoveSecondaryAdmin(adminMail)}
+                            disabled={updatingRoleId === entry.id}
+                            onClick={() =>
+                              handleToggleAdminRole({
+                                id: entry.id,
+                                email: entry.email,
+                                nextRole: 'CUSTOMER',
+                              })
+                            }
                             className="inline-flex items-center gap-1 text-red-300 hover:text-red-200 text-xs cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Remove</span>
+                            <UserMinus className="w-3.5 h-3.5" />
+                            <span>Remove Admin</span>
                           </button>
-                        )}
+                        ) : null}
                       </div>
                     ))}
                   </div>
+
+                  {isOwner && (
+                    <form
+                      onSubmit={handleAppointByEmail}
+                      className="pt-3 border-t border-slate-800 space-y-2.5"
+                    >
+                      <label className="text-xs font-semibold text-white block">
+                        Appoint Existing Registered User as ADMIN
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="email"
+                          required
+                          value={appointEmailInput}
+                          onChange={(e) => setAppointEmailInput(e.target.value)}
+                          placeholder="registered-user@company.com"
+                          className="flex-1 px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={appointSubmitting}
+                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          {appointSubmitting ? 'Appointing...' : 'Appoint Admin'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
 
-                <form
-                  onSubmit={handleAdminEmailMutation}
-                  className="lg:col-span-6 rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-4"
-                >
-                  <div>
-                    <h2 className="font-display text-lg font-bold text-white">
-                      Add or Replace Admin Email
-                    </h2>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Passcode verification is required for every administrator email change.
-                    </p>
+                {/* Security Settings, OWNER Email & MFA */}
+                <div className="lg:col-span-6 space-y-6">
+                  {/* Integrations & MFA Enforcement */}
+                  <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-4">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-white">
+                        Security Policy &amp; Integration Status
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Private API keys remain strictly server-side and are never returned to the
+                        browser.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 text-xs">
+                      <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3">
+                        <div className="text-slate-400">Database Mode</div>
+                        <div className="font-semibold text-teal-300 mt-0.5">
+                          {data?.integrationsStatus.supabaseConnected
+                            ? 'Supabase PostgreSQL'
+                            : 'Memory Preview'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3">
+                        <div className="text-slate-400">Gemini Server Key</div>
+                        <div className="font-semibold text-white mt-0.5">
+                          {data?.integrationsStatus.geminiConfigured
+                            ? 'Configured (Server-Only)'
+                            : 'Not Configured'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-lg bg-[#060B19] border border-slate-800 px-4 py-3 text-xs">
+                      <div>
+                        <div className="font-semibold text-white">Require OWNER MFA</div>
+                        <div className="text-[11px] text-slate-400">
+                          Enforces TOTP AAL2 on Supabase OWNER sign-in when enrolled.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!isOwner || updatingMfaSetting}
+                        onClick={() =>
+                          handleToggleOwnerMfaRequirement(
+                            !(data?.integrationsStatus.ownerMfaRequired ?? true)
+                          )
+                        }
+                        className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer disabled:opacity-60 ${
+                          data?.integrationsStatus.ownerMfaRequired
+                            ? 'bg-teal-950/60 text-teal-300 border-teal-700/50'
+                            : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {data?.integrationsStatus.ownerMfaRequired ? 'Enforced' : 'Optional'}
+                      </button>
+                    </div>
+
+                    {isOwner && (
+                      <div className="rounded-lg bg-[#060B19] border border-slate-800 p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                            <Smartphone className="w-4 h-4 text-teal-400" />
+                            <span>OWNER TOTP Authenticator Setup (Supabase MFA)</span>
+                          </div>
+                          {isSupabaseConfigured() && !mfaQrSvg && (
+                            <button
+                              type="button"
+                              disabled={enrollingMfa}
+                              onClick={handleStartMfaEnrollment}
+                              className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-md cursor-pointer"
+                            >
+                              {enrollingMfa ? 'Preparing...' : 'Enroll TOTP MFA'}
+                            </button>
+                          )}
+                        </div>
+                        {!isSupabaseConfigured() && (
+                          <p className="text-[11px] text-slate-400">
+                            TOTP QR enrollment activates once your Supabase project URL and
+                            publishable key are connected.
+                          </p>
+                        )}
+                        {mfaQrSvg && (
+                          <form onSubmit={handleVerifyMfaEnrollment} className="space-y-3 pt-2">
+                            <div className="bg-white p-2 rounded-lg inline-block">
+                              <img src={mfaQrSvg} alt="Authenticator QR Code" className="w-32 h-32" />
+                            </div>
+                            {mfaSecret && (
+                              <div className="text-[11px] font-mono text-slate-400 break-all">
+                                Manual key: {mfaSecret}
+                              </div>
+                            )}
+                            <div className="flex gap-2">
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                required
+                                value={mfaCodeInput}
+                                onChange={(e) => setMfaCodeInput(e.target.value)}
+                                placeholder="6-digit code"
+                                className="w-36 px-3 py-2 text-xs font-mono bg-[#0B1224] border border-slate-700 rounded-lg text-white"
+                              />
+                              <button
+                                type="submit"
+                                disabled={enrollingMfa}
+                                className="px-4 py-2 text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white rounded-lg cursor-pointer"
+                              >
+                                Verify &amp; Bind
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 p-1 bg-[#060B19] border border-slate-800 rounded-lg text-xs font-semibold">
-                    <button
-                      type="button"
-                      onClick={() => setAdminEmailAction('add')}
-                      className={`py-2 rounded-md cursor-pointer ${
-                        adminEmailAction === 'add'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
+                  {/* OWNER Contact Email Update */}
+                  {isOwner && (
+                    <form
+                      onSubmit={handleUpdateOwnerEmail}
+                      className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-3"
                     >
-                      Add Authorized Email
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAdminEmailAction('replace')}
-                      className={`py-2 rounded-md cursor-pointer ${
-                        adminEmailAction === 'replace'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      Replace Primary Email
-                    </button>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs text-slate-300">
-                      {adminEmailAction === 'add'
-                        ? 'Admin Email to Add'
-                        : 'New Primary Admin Email'}
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={adminEmailInput}
-                      onChange={(e) => setAdminEmailInput(e.target.value)}
-                      placeholder="owner@yourcompany.com"
-                      className="w-full px-3.5 py-2.5 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs text-slate-300">Current Administrator Passcode</label>
-                    <input
-                      type="password"
-                      required
-                      value={adminPasscodeConfirm}
-                      onChange={(e) => setAdminPasscodeConfirm(e.target.value)}
-                      placeholder="Confirm current passcode"
-                      className="w-full px-3.5 py-2.5 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={updatingAdminEmail}
-                    className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
-                  >
-                    {updatingAdminEmail
-                      ? 'Verifying Passcode...'
-                      : adminEmailAction === 'add'
-                      ? 'Add Admin Email'
-                      : 'Replace Primary Admin Email'}
-                  </button>
-                </form>
+                      <h3 className="font-display text-sm font-bold text-white">
+                        Update Primary OWNER Contact Email
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        Only the OWNER can change the primary owner email (requires fresh reauthentication).
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="email"
+                          required
+                          value={ownerEmailInput}
+                          onChange={(e) => setOwnerEmailInput(e.target.value)}
+                          placeholder="new-owner@yourcompany.com"
+                          className="flex-1 px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={updatingOwnerEmail}
+                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          {updatingOwnerEmail ? 'Updating...' : 'Update OWNER Email'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               </div>
             )}
 
-            {/* Tab 4: Leads */}
+            {/* Tab 5: Leads */}
             {activeTab === 'leads' && (
               <div className="rounded-xl bg-[#0B1224] border border-slate-800 overflow-x-auto">
                 {data && data.leads.length > 0 ? (
@@ -1498,14 +1857,14 @@ export function AdminDashboard({
               </div>
             )}
 
-            {/* Tab 5: Security Audit Log */}
+            {/* Tab 6: Security Audit Log */}
             {activeTab === 'audit' && (
               <div className="rounded-xl bg-[#0B1224] border border-slate-800 overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[640px]">
+                <table className="w-full text-left border-collapse min-w-[680px]">
                   <thead>
                     <tr className="border-b border-slate-800 text-[11px] font-semibold text-slate-400">
                       <th className="py-3 px-4">Timestamp</th>
-                      <th className="py-3 px-4">Actor</th>
+                      <th className="py-3 px-4">Actor &amp; Role</th>
                       <th className="py-3 px-4">Action</th>
                       <th className="py-3 px-4">Target</th>
                     </tr>
@@ -1516,7 +1875,14 @@ export function AdminDashboard({
                         <td className="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
                           {new Date(log.timestamp).toLocaleString()}
                         </td>
-                        <td className="py-3 px-4 font-mono text-teal-300">{log.actor}</td>
+                        <td className="py-3 px-4">
+                          <span className="font-mono text-teal-300">{log.actor}</span>
+                          {log.actorRole && (
+                            <span className="ml-2 px-1.5 py-0.5 text-[10px] rounded bg-slate-800 text-slate-300">
+                              {log.actorRole}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-white">{log.action}</td>
                         <td className="py-3 px-4 font-mono text-slate-300">{log.target}</td>
                       </tr>
@@ -1528,6 +1894,56 @@ export function AdminDashboard({
           </>
         )}
       </div>
+
+      {/* Sensitive-Action Reauthentication Modal */}
+      {reauthOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reauth-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#0B1224] border border-slate-700 p-5 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-5 h-5 text-amber-300" />
+              <h2 id="reauth-modal-title" className="font-display text-base font-bold text-white">
+                Confirm OWNER Passcode
+              </h2>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Your recent confirmation window expired. Re-enter the server passcode to authorize
+              sensitive role, deletion, or platform configuration changes for the next 10 minutes.
+            </p>
+            <form onSubmit={handleConfirmReauth} className="space-y-3">
+              <input
+                type="password"
+                required
+                value={reauthPasscode}
+                onChange={(e) => setReauthPasscode(e.target.value)}
+                placeholder="Enter server passcode"
+                className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white"
+              />
+              {reauthError && <p className="text-xs text-red-400">{reauthError}</p>}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReauthOpen(false)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={reauthSubmitting}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
+                >
+                  {reauthSubmitting ? 'Verifying...' : 'Confirm Identity'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

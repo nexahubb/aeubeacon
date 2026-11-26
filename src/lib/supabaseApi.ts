@@ -1,12 +1,14 @@
 import { getSupabaseClient } from './supabaseClient';
-import type { PlanTier } from '../types/admin';
+import type { AccountRole, AdminSessionUser, PlanTier } from '../types/admin';
 
 export interface UserProfile {
   id: string;
   email: string;
   full_name: string | null;
   company: string | null;
-  role: 'user' | 'admin';
+  role: AccountRole;
+  is_owner: boolean;
+  status: 'active' | 'suspended';
   created_at: string;
 }
 
@@ -29,7 +31,6 @@ export async function signUpWithSupabase(params: {
   fullName: string;
   company: string;
   domain: string;
-  plan: PlanTier;
 }) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
@@ -42,7 +43,6 @@ export async function signUpWithSupabase(params: {
         full_name: params.fullName,
         company: params.company,
         domain: params.domain,
-        initial_plan: params.plan,
       },
     },
   });
@@ -55,6 +55,24 @@ export async function signInWithSupabase(email: string, password: string) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
   const { data, error } = await client.auth.signInWithPassword({ email, password });
+  if (error) throw error;
+  return data;
+}
+
+export async function signInWithGoogleSupabase(redirectTo?: string) {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Connect Supabase Auth with Google OAuth enabled to use Google sign-in.');
+  }
+  const { data, error } = await client.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo: redirectTo || window.location.origin,
+      queryParams: {
+        prompt: 'select_account',
+      },
+    },
+  });
   if (error) throw error;
   return data;
 }
@@ -82,7 +100,7 @@ export async function fetchCurrentProfile(): Promise<UserProfile | null> {
 
   const { data, error } = await client
     .from('profiles')
-    .select('id, email, full_name, company, role, created_at')
+    .select('id, email, full_name, company, role, is_owner, status, created_at')
     .eq('id', userData.user.id)
     .single();
 
@@ -102,23 +120,13 @@ export async function fetchUserWorkspaces(): Promise<WorkspaceRow[]> {
   return data as WorkspaceRow[];
 }
 
-export async function createWorkspace(input: {
-  company: string;
-  domain: string;
-  plan?: PlanTier;
-}) {
+// Client self-service workspace creation always initializes on Starter limits;
+// DB trigger also enforces Starter plan & limits for CUSTOMER role.
+export async function createWorkspace(input: { company: string; domain: string }) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
   const { data: userData } = await client.auth.getUser();
   if (!userData.user) throw new Error('Please sign in first.');
-
-  const plan = input.plan ?? 'starter';
-  const limits =
-    plan === 'starter'
-      ? { prompts_per_week_limit: 5, audit_pages_limit: 15, llms_count: 2 }
-      : plan === 'growth'
-      ? { prompts_per_week_limit: 1400, audit_pages_limit: 500, llms_count: 8 }
-      : { prompts_per_week_limit: 5250, audit_pages_limit: 2500, llms_count: 8 };
 
   const { data, error } = await client
     .from('workspaces')
@@ -126,8 +134,10 @@ export async function createWorkspace(input: {
       owner_id: userData.user.id,
       company: input.company,
       domain: input.domain,
-      plan,
-      ...limits,
+      plan: 'starter',
+      prompts_per_week_limit: 5,
+      audit_pages_limit: 15,
+      llms_count: 2,
     })
     .select()
     .single();
@@ -183,6 +193,55 @@ export async function triggerLiveAeoAuditEdgeFunction(workspaceId: string, domai
   });
   if (error) throw error;
   return data;
+}
+
+export async function enrollOwnerTotpMfa() {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { data, error } = await client.auth.mfa.enroll({
+    factorType: 'totp',
+    friendlyName: 'AEOBeacon Owner Authenticator',
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function verifyOwnerTotpChallenge(factorId: string, code: string) {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { data: challenge, error: chalErr } = await client.auth.mfa.challenge({ factorId });
+  if (chalErr) throw chalErr;
+  const { data, error } = await client.auth.mfa.verify({
+    factorId,
+    challengeId: challenge.id,
+    code,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function getVerifiedTotpFactorId(): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client.auth.mfa.listFactors();
+  if (error || !data) return null;
+  const verified = data.totp.find((f) => f.status === 'verified');
+  return verified?.id ?? null;
+}
+
+export async function exchangeSupabaseTokenForConsoleSession(
+  accessToken: string
+): Promise<{ user?: AdminSessionUser; code?: string; error?: string }> {
+  const res = await fetch('/api/admin/supabase-login', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: JSON.stringify({ accessToken }),
+  });
+  return (await res.json()) as { user?: AdminSessionUser; code?: string; error?: string };
 }
 
 export function subscribeToAdminRealtime(onChange: () => void): () => void {
