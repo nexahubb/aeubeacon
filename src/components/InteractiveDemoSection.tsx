@@ -18,11 +18,11 @@ import {
   OPTIMIZATION_TASKS,
   OptimizationTask,
   PLATFORM_METRICS,
-  TREND_LABELS,
   VISIBILITY_TREND_SERIES,
 } from '../data/demoData';
 import { trackEvent } from '../lib/analytics';
 import { TrustIndicators } from './TrustIndicators';
+import { VisibilityTrendChart } from './VisibilityTrendChart';
 
 export type DemoTabId =
   | 'visibility'
@@ -221,28 +221,20 @@ export function InteractiveDemoSection({
                   </div>
                 </div>
 
-                {/* Historical Bar Trend */}
+                {/* Historical Fluctuating & Rising Trend */}
                 <div className="bg-[#060B19] border border-slate-800 rounded-lg p-4 sm:p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-4">
-                    <span className="font-semibold text-white">
-                      Monthly Visibility Trend ({PLATFORM_OPTIONS.find((p) => p.id === selectedPlatform)?.label})
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-white">
+                        Monthly Visibility Trend ({PLATFORM_OPTIONS.find((p) => p.id === selectedPlatform)?.label})
+                      </span>
+                      <span className="font-mono text-[11px] text-teal-400 tabular-nums">
+                        +{currentVis - trend[0]} pts net (May–Dec)
+                      </span>
+                    </div>
                     <span className="text-slate-400">Illustrative Demonstration Data</span>
                   </div>
-                  <div className="grid grid-cols-8 gap-1.5 sm:gap-3 items-end h-40 sm:h-44 pt-4">
-                    {trend.map((val, idx) => (
-                      <div key={TREND_LABELS[idx]} className="flex flex-col items-center gap-1.5 sm:gap-2 h-full justify-end">
-                        <span className="font-mono text-[10px] sm:text-xs text-slate-300 tabular-nums">{val}%</span>
-                        <div
-                          style={{ height: `${Math.max(18, val * 1.4)}%` }}
-                          className="w-full max-w-[44px] rounded-t-md bg-blue-600/85 hover:bg-teal-400 transition-colors"
-                        />
-                        <span className="font-mono text-[10px] sm:text-[11px] text-slate-500">
-                          {TREND_LABELS[idx]}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                  <VisibilityTrendChart series={trend} />
                 </div>
               </div>
             )}

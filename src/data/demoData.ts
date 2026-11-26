@@ -155,15 +155,15 @@ export const PLATFORM_METRICS: Record<Exclude<AIPlatformId, 'all'>, PlatformMetr
 };
 
 export const VISIBILITY_TREND_SERIES: Record<AIPlatformId, number[]> = {
-  all: [24, 27, 29, 33, 35, 39, 42, 47],
-  chatgpt: [21, 24, 26, 30, 34, 38, 41, 44],
-  perplexity: [30, 34, 38, 43, 47, 51, 55, 58],
-  claude: [18, 20, 22, 26, 29, 32, 35, 37],
-  gemini: [26, 29, 31, 36, 40, 43, 46, 49],
-  ai_overviews: [28, 31, 35, 38, 42, 46, 49, 52],
-  copilot: [20, 23, 25, 29, 32, 35, 38, 41],
-  grok: [15, 17, 20, 22, 25, 28, 31, 34],
-  deepseek: [17, 20, 23, 26, 29, 33, 36, 39],
+  all: [24, 31, 26, 35, 31, 41, 38, 47],
+  chatgpt: [21, 28, 23, 33, 29, 38, 35, 44],
+  perplexity: [30, 39, 34, 46, 42, 52, 48, 58],
+  claude: [18, 24, 20, 29, 25, 33, 31, 37],
+  gemini: [26, 33, 28, 39, 35, 44, 41, 49],
+  ai_overviews: [28, 36, 31, 42, 38, 48, 45, 52],
+  copilot: [20, 26, 22, 31, 28, 36, 34, 41],
+  grok: [15, 21, 17, 26, 23, 30, 28, 34],
+  deepseek: [17, 23, 19, 29, 26, 34, 32, 39],
 };
 
 export const TREND_LABELS = ['May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

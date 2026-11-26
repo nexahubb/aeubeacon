@@ -20,7 +20,6 @@ import {
   COMPETITOR_ROWS,
   OPTIMIZATION_TASKS,
   PLATFORM_METRICS,
-  TREND_LABELS,
   VISIBILITY_TREND_SERIES,
   type AIPlatformId,
 } from '../data/demoData';
@@ -31,6 +30,7 @@ import {
   uploadWorkspaceReportCsv,
 } from '../lib/supabaseApi';
 import { TrustIndicators } from './TrustIndicators';
+import { VisibilityTrendChart } from './VisibilityTrendChart';
 
 interface UserDashboardProps {
   user: ManagedUser;
@@ -420,23 +420,17 @@ export function UserDashboard({
 
             <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-sm font-bold text-white">
-                  8-Month Visibility Trend ({user.domain})
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-display text-sm font-bold text-white">
+                    8-Month Visibility Trend ({user.domain})
+                  </h2>
+                  <span className="font-mono text-[11px] text-teal-400 tabular-nums">
+                    +{latestVis - series[0]} pts net
+                  </span>
+                </div>
                 <span className="text-[11px] text-slate-400">Illustrative Workspace Metrics</span>
               </div>
-              <div className="grid grid-cols-8 gap-1.5 sm:gap-4 items-end h-36 sm:h-40 pt-4">
-                {series.map((val, idx) => (
-                  <div key={TREND_LABELS[idx]} className="flex flex-col items-center gap-1.5 sm:gap-2 h-full justify-end">
-                    <span className="font-mono text-[10px] sm:text-[11px] text-slate-300 tabular-nums">{val}%</span>
-                    <div
-                      style={{ height: `${Math.max(12, val * 1.4)}%` }}
-                      className="w-full max-w-[36px] rounded-t-md bg-gradient-to-t from-blue-600 to-teal-400"
-                    />
-                    <span className="text-[10px] sm:text-[11px] text-slate-500">{TREND_LABELS[idx]}</span>
-                  </div>
-                ))}
-              </div>
+              <VisibilityTrendChart series={series} compact />
             </div>
           </div>
         )}
