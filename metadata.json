@@ -1,0 +1,6 @@
+{
+  "name": "AEOBeacon",
+  "description": "Track how AI platforms discover, mention and recommend your business. Uncover citation opportunities and turn AI search visibility into measurable growth.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
