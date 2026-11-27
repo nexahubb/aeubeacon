@@ -72,21 +72,28 @@ export function ConversionAndFooter({
             <div className="col-span-2 md:col-span-2 space-y-3">
               <a
                 href="#top"
-                className="font-display text-lg font-bold tracking-tight text-white inline-flex items-center gap-2.5"
+                className="font-display text-2xl font-extrabold tracking-tight text-white inline-flex items-center gap-3"
               >
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                  className="w-8 h-8 shrink-0"
+                >
                   <rect
                     width="24"
                     height="24"
                     rx="6"
-                    fill="#111A36"
-                    stroke="#2563EB"
-                    strokeWidth="1.5"
+                    fill="#0F1936"
+                    stroke="#3B82F6"
+                    strokeWidth="1.6"
                   />
-                  <path d="M12 5L17.5 17H14.6L12 11.2L9.4 17H6.5L12 5Z" fill="#3B82F6" />
-                  <circle cx="12" cy="16.5" r="1.75" fill="#14B8A6" />
+                  <path d="M12 4.6L18 17.4H14.8L12 11.1L9.2 17.4H6L12 4.6Z" fill="#3B82F6" />
+                  <circle cx="12" cy="16.7" r="1.9" fill="#14B8A6" />
                 </svg>
-                <span>AEOBeacon</span>
+                <span>
+                  AEO<span className="text-blue-400">Beacon</span>
+                </span>
               </a>
               <p className="text-xs text-slate-400 max-w-xs leading-relaxed">
                 AI search visibility, competitor intelligence, citation discovery, and technical AEO

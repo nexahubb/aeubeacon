@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
-import { ArrowRight, Play, Compass, CheckCircle2, ArrowUpRight } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
+import {
+  Activity,
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  Compass,
+  Link2,
+  Play,
+  Radar,
+} from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
 import { MouseTiltCard } from './InteractiveSurface';
 import {
@@ -31,6 +40,7 @@ export function HeroSection({ onStartFree, onWatchDemo, onExploreDemo }: HeroSec
   const [activePlatformIdx, setActivePlatformIdx] = useState(0);
   const heroRef = useRef<HTMLElement>(null);
   const [ambientPos, setAmbientPos] = useState({ x: 70, y: 20 });
+  const prefersReducedMotion = useReducedMotion();
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -144,8 +154,79 @@ export function HeroSection({ onStartFree, onWatchDemo, onExploreDemo }: HeroSec
             </p>
           </div>
 
-          {/* Right Column: Layered Animated Product Preview with 3D Tilt & Cursor Glow */}
-          <div className="lg:col-span-6">
+          {/* Right Column: Layered Animated Product Preview with 3D Tilt & Floating AI Discovery Badges */}
+          <div className="lg:col-span-6 relative lg:px-3 lg:py-4">
+            {/* Floating Badge 1: AI Discovery (Desktop Top-Left Perimeter) */}
+            <motion.div
+              aria-hidden="true"
+              animate={
+                prefersReducedMotion
+                  ? undefined
+                  : {
+                      y: [0, -5, 0],
+                      opacity: [0.92, 1, 0.92],
+                    }
+              }
+              transition={{
+                duration: 4.6,
+                repeat: Infinity,
+                ease: 'easeInOut',
+              }}
+              className="hidden lg:flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1731]/95 backdrop-blur-md border border-blue-500/35 shadow-[0_12px_32px_rgba(6,11,25,0.75)] absolute -top-2 left-0 z-20 pointer-events-none"
+            >
+              <motion.span
+                animate={prefersReducedMotion ? undefined : { opacity: [0.65, 1, 0.65], scale: [0.96, 1.06, 0.96] }}
+                transition={{ duration: 2.8, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/40 text-blue-300"
+              >
+                <Radar className="w-3.5 h-3.5" />
+              </motion.span>
+              <div>
+                <div className="text-xs font-semibold text-white leading-tight whitespace-nowrap">
+                  AI Discovery
+                </div>
+                <div className="text-[10px] text-slate-400 whitespace-nowrap">
+                  8 answer engines scanned
+                </div>
+              </div>
+            </motion.div>
+
+            {/* Floating Badge 2: Real-time monitoring (Desktop Top-Right Perimeter) */}
+            <motion.div
+              aria-hidden="true"
+              animate={
+                prefersReducedMotion
+                  ? undefined
+                  : {
+                      y: [0, 5, 0],
+                      opacity: [0.9, 1, 0.9],
+                    }
+              }
+              transition={{
+                duration: 5.2,
+                delay: 0.6,
+                repeat: Infinity,
+                ease: 'easeInOut',
+              }}
+              className="hidden lg:flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1731]/95 backdrop-blur-md border border-teal-500/35 shadow-[0_12px_32px_rgba(6,11,25,0.75)] absolute top-14 -right-3 z-20 pointer-events-none"
+            >
+              <motion.span
+                animate={prefersReducedMotion ? undefined : { opacity: [0.6, 1, 0.6], scale: [0.95, 1.08, 0.95] }}
+                transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-teal-500/15 border border-teal-400/40 text-teal-300"
+              >
+                <Activity className="w-3.5 h-3.5" />
+              </motion.span>
+              <div>
+                <div className="text-xs font-semibold text-white leading-tight whitespace-nowrap">
+                  Real-time monitoring
+                </div>
+                <div className="text-[10px] text-teal-300/90 whitespace-nowrap">
+                  Brand mention alerts
+                </div>
+              </div>
+            </motion.div>
+
             <MouseTiltCard intensity={4.5}>
               <motion.div
                 initial={{ opacity: 0, y: 18 }}
@@ -344,6 +425,70 @@ export function HeroSection({ onStartFree, onWatchDemo, onExploreDemo }: HeroSec
               </div>
             </motion.div>
             </MouseTiltCard>
+
+            {/* Floating Badge 3: Citation tracking (Desktop Bottom-Left Perimeter) */}
+            <motion.div
+              aria-hidden="true"
+              animate={
+                prefersReducedMotion
+                  ? undefined
+                  : {
+                      y: [0, -4, 0],
+                      opacity: [0.92, 1, 0.92],
+                    }
+              }
+              transition={{
+                duration: 4.9,
+                delay: 1.1,
+                repeat: Infinity,
+                ease: 'easeInOut',
+              }}
+              className="hidden lg:flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1731]/95 backdrop-blur-md border border-blue-500/35 shadow-[0_12px_32px_rgba(6,11,25,0.75)] absolute -bottom-2 left-4 z-20 pointer-events-none"
+            >
+              <motion.span
+                animate={prefersReducedMotion ? undefined : { opacity: [0.65, 1, 0.65], scale: [0.96, 1.06, 0.96] }}
+                transition={{ duration: 3.0, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/40 text-blue-300"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+              </motion.span>
+              <div>
+                <div className="text-xs font-semibold text-white leading-tight whitespace-nowrap">
+                  Citation tracking
+                </div>
+                <div className="text-[10px] text-slate-400 whitespace-nowrap">
+                  Verified source attribution
+                </div>
+              </div>
+            </motion.div>
+
+            {/* Responsive Mobile / Tablet AI Discovery Strip */}
+            <div className="mt-4 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 lg:hidden">
+              <motion.div
+                animate={prefersReducedMotion ? undefined : { opacity: [0.88, 1, 0.88] }}
+                transition={{ duration: 3.2, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0D1731] border border-blue-500/35 text-xs font-medium text-slate-200"
+              >
+                <Radar className="w-3.5 h-3.5 text-blue-400" />
+                <span>AI Discovery</span>
+              </motion.div>
+              <motion.div
+                animate={prefersReducedMotion ? undefined : { opacity: [0.88, 1, 0.88] }}
+                transition={{ duration: 3.2, delay: 0.5, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0D1731] border border-teal-500/35 text-xs font-medium text-slate-200"
+              >
+                <Activity className="w-3.5 h-3.5 text-teal-400" />
+                <span>Real-time monitoring</span>
+              </motion.div>
+              <motion.div
+                animate={prefersReducedMotion ? undefined : { opacity: [0.88, 1, 0.88] }}
+                transition={{ duration: 3.2, delay: 1.0, repeat: Infinity, ease: 'easeInOut' }}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0D1731] border border-blue-500/35 text-xs font-medium text-slate-200"
+              >
+                <Link2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>Citation tracking</span>
+              </motion.div>
+            </div>
           </div>
         </div>
       </div>

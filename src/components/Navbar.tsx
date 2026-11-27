@@ -40,25 +40,25 @@ export function Navbar({ onStartFree, onLogIn }: NavbarProps) {
           : 'bg-[#060B19]/80 backdrop-blur-sm border-b border-transparent'
       }`}
     >
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
-        {/* Zone 1: Single-element Brand Wordmark */}
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-[72px] sm:h-20 flex items-center justify-between gap-6">
+        {/* Zone 1: Commanding single-element Brand Wordmark */}
         <a
           href="#top"
-          className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 flex items-center gap-2.5"
+          className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 flex items-center gap-3 group"
         >
           <svg
-            width="22"
-            height="22"
             viewBox="0 0 24 24"
             fill="none"
             aria-hidden="true"
-            className="shrink-0"
+            className="w-8 h-8 sm:w-10 sm:h-10 shrink-0 transition-transform duration-200 group-hover:scale-105"
           >
-            <rect width="24" height="24" rx="6" fill="#111A36" stroke="#2563EB" strokeWidth="1.5" />
-            <path d="M12 5L17.5 17H14.6L12 11.2L9.4 17H6.5L12 5Z" fill="#3B82F6" />
-            <circle cx="12" cy="16.5" r="1.75" fill="#14B8A6" />
+            <rect width="24" height="24" rx="6" fill="#0F1936" stroke="#3B82F6" strokeWidth="1.6" />
+            <path d="M12 4.6L18 17.4H14.8L12 11.1L9.2 17.4H6L12 4.6Z" fill="#3B82F6" />
+            <circle cx="12" cy="16.7" r="1.9" fill="#14B8A6" />
           </svg>
-          <span>AEOBeacon</span>
+          <span>
+            AEO<span className="text-blue-400">Beacon</span>
+          </span>
         </a>
 
         {/* Zone 2: Concise single-line navigation links */}

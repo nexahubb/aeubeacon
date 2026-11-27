@@ -3,13 +3,11 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   Captions,
   CheckCircle2,
-  Code2,
   Maximize2,
   Minimize2,
   MousePointer2,
   Pause,
   Play,
-  Repeat,
   RotateCcw,
 } from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
@@ -158,10 +156,8 @@ export function VideoDemoSection({
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [captionsOn, setCaptionsOn] = useState(true);
-  const [loopPreview, setLoopPreview] = useState(true);
   const [playbackRate, setPlaybackRate] = useState<1 | 1.5>(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showIntegrationGuide, setShowIntegrationGuide] = useState(false);
   const [posterLoadError, setPosterLoadError] = useState(false);
   const [clickPulseCount, setClickPulseCount] = useState(0);
   const [userTapRipple, setUserTapRipple] = useState<{ id: number; x: number; y: number } | null>(
@@ -198,17 +194,13 @@ export function VideoDemoSection({
               label: 'walkthrough_90s_complete',
             });
           }
-          if (loopPreview) {
-            return 0;
-          }
-          setIsPlaying(false);
-          return TOTAL_DURATION;
+          return 0;
         }
         return next;
       });
     }, tickMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, hasNativeVideo, loopPreview, playbackRate]);
+  }, [isPlaying, hasNativeVideo, playbackRate]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -326,7 +318,7 @@ export function VideoDemoSection({
       className="bg-slate-50 text-slate-900 py-16 sm:py-20 lg:py-28 border-b border-slate-200"
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-8 sm:mb-10">
+        <div className="mb-8 sm:mb-10">
           <div className="max-w-2xl space-y-3">
             <p className="text-sm font-semibold text-blue-700">Product Demo Walkthrough</p>
             <h2 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-950 [text-wrap:balance]">
@@ -336,42 +328,6 @@ export function VideoDemoSection({
               Discover how one platform helps you monitor AI visibility, understand competitors and
               identify opportunities to improve your brand&rsquo;s presence.
             </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                const nextLoop = !loopPreview;
-                setLoopPreview(nextLoop);
-                if (!hasStarted && nextLoop) {
-                  setHasStarted(true);
-                  setIsPlaying(true);
-                  trackEvent('demo_video_play', {
-                    section: 'video_demo',
-                    label: 'looping_preview_toggle',
-                  });
-                }
-              }}
-              aria-pressed={loopPreview}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                loopPreview
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              <Repeat className="w-3.5 h-3.5" />
-              <span>{loopPreview ? 'Looping Preview: On' : 'Looping Preview'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowIntegrationGuide((prev) => !prev)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              <span>Asset &amp; MP4 Setup</span>
-            </button>
           </div>
         </div>
 
@@ -400,15 +356,13 @@ export function VideoDemoSection({
                 preload="metadata"
                 autoPlay
                 muted
-                loop={loopPreview}
+                loop
                 playsInline
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                 onEnded={() => {
-                  if (loopPreview && nativeVideoRef.current) {
+                  if (nativeVideoRef.current) {
                     nativeVideoRef.current.currentTime = 0;
                     nativeVideoRef.current.play().catch(() => {});
-                  } else {
-                    setIsPlaying(false);
                   }
                   if (!completedTrackedRef.current) {
                     completedTrackedRef.current = true;
@@ -1020,29 +974,6 @@ export function VideoDemoSection({
             </div>
           </div>
         </div>
-
-        {/* Transparent Placeholder Notice + MP4/WebM Replacement Instructions */}
-        {showIntegrationGuide && (
-          <div className="mt-6 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-3 text-sm text-slate-700">
-            <div className="font-display font-bold text-slate-950">
-              Replacing the Animated Walkthrough Placeholder with Final Video Assets
-            </div>
-            <p className="text-slate-600 leading-relaxed break-words">
-              This player currently renders an interactive 6-chapter animated walkthrough placeholder
-              so visitors can inspect the full 90-second sequence without broken media. To switch
-              to encoded video assets, pass your hosted file URLs to{' '}
-              <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded break-all">
-                &lt;VideoDemoSection mp4Src=&quot;/media/aeobeacon-demo.mp4&quot;
-                webmSrc=&quot;/media/aeobeacon-demo.webm&quot;
-                captionsVttSrc=&quot;/media/aeobeacon-demo.vtt&quot; /&gt;
-              </code>
-              . The component automatically renders a native HTML5{' '}
-              <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">&lt;video&gt;</code>{' '}
-              element with deferred loading (<code className="font-mono text-xs">preload=&quot;none&quot;</code>),
-              poster thumbnail, WebM/MP4 fallback sources, and WebVTT closed captions.
-            </p>
-          </div>
-        )}
       </div>
     </section>
   );
