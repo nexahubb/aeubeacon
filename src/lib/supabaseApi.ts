@@ -271,7 +271,6 @@ export async function submitPublicLead(payload: {
     headers: {
       'Content-Type': 'application/json',
       apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
     },
     body: JSON.stringify({
       action: 'lead',

@@ -121,7 +121,6 @@ export function trackEvent(
       headers: {
         'Content-Type': 'application/json',
         apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
       },
       keepalive: true,
       body: JSON.stringify({
