@@ -418,7 +418,7 @@ Deno.serve(async (req) => {
       ] = await Promise.all([
         adminClient
           .from('profiles')
-          .select('id, email, full_name, company, role, is_owner, status, created_at')
+          .select('id, email, full_name, company, role, is_owner, status, last_active_at, created_at')
           .order('created_at', { ascending: false }),
         adminClient
           .from('workspaces')
@@ -437,7 +437,7 @@ Deno.serve(async (req) => {
           .limit(50),
         adminClient
           .from('analytics_events')
-          .select('id, event_name, section, label, metadata, utm_source, referrer_domain, landing_path, created_at')
+          .select('id, user_id, event_name, section, label, metadata, utm_source, referrer_domain, landing_path, created_at')
           .order('created_at', { ascending: false })
           .limit(500),
       ]);
@@ -447,8 +447,62 @@ Deno.serve(async (req) => {
         if (!wsByOwner.has(ws.owner_id)) wsByOwner.set(ws.owner_id, ws);
       }
 
+      const telemetryByProfile = new Map<
+        string,
+        {
+          totalActions: number;
+          pageViews: number;
+          ctaClicks: number;
+          conversionsCount: number;
+          lastEventAt: string | null;
+        }
+      >();
+      for (const ev of events ?? []) {
+        const uid = (ev as { user_id?: string | null }).user_id;
+        if (!uid || ev.event_name === 'web_vital') continue;
+        const curr = telemetryByProfile.get(uid) ?? {
+          totalActions: 0,
+          pageViews: 0,
+          ctaClicks: 0,
+          conversionsCount: 0,
+          lastEventAt: null,
+        };
+        curr.totalActions += 1;
+        if (ev.event_name === 'page_view') curr.pageViews += 1;
+        if (
+          ev.event_name === 'hero_cta_click' ||
+          ev.event_name === 'section_conversion' ||
+          ev.event_name === 'dashboard_tab_click' ||
+          ev.event_name === 'platform_filter' ||
+          ev.event_name === 'pricing_interaction' ||
+          ev.event_name === 'interactive_demo_action'
+        ) {
+          curr.ctaClicks += 1;
+        }
+        if (
+          ev.event_name === 'registration_complete' ||
+          ev.event_name === 'free_audit_complete' ||
+          ev.event_name === 'workspace_setup_saved' ||
+          ev.event_name === 'live_audit_run' ||
+          ev.event_name === 'report_export'
+        ) {
+          curr.conversionsCount += 1;
+        }
+        if (!curr.lastEventAt || ev.created_at > curr.lastEventAt) {
+          curr.lastEventAt = ev.created_at;
+        }
+        telemetryByProfile.set(uid, curr);
+      }
+
       const users = (profiles ?? []).map((p) => {
         const ws = wsByOwner.get(p.id) as Record<string, unknown> | undefined;
+        const t = telemetryByProfile.get(p.id);
+        const convPct =
+          t && t.pageViews > 0
+            ? Math.min(100, Math.round((t.conversionsCount / t.pageViews) * 1000) / 10)
+            : t && t.totalActions > 0
+            ? Math.min(100, Math.round((t.conversionsCount / t.totalActions) * 1000) / 10)
+            : 0;
         return {
           id: (ws?.id as string) || p.id,
           profileId: p.id,
@@ -464,6 +518,17 @@ Deno.serve(async (req) => {
           auditPagesLimit: Number(ws?.audit_pages_limit ?? 15),
           llmsCount: Number(ws?.llms_count ?? 2),
           createdAt: p.created_at,
+          lastActiveAt: (p as { last_active_at?: string }).last_active_at || p.created_at,
+          telemetry: t
+            ? {
+                totalActions: t.totalActions,
+                pageViews: t.pageViews,
+                ctaClicks: t.ctaClicks,
+                conversionsCount: t.conversionsCount,
+                conversionRatePct: convPct,
+                lastEventAt: t.lastEventAt,
+              }
+            : undefined,
         };
       });
 
@@ -1389,6 +1454,235 @@ Deno.serve(async (req) => {
         status: 201,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
+    }
+
+    if (action === 'user-telemetry') {
+      const targetId = sanitizeText(body.profileId ?? body.userId ?? body.id, 120);
+      if (!targetId) {
+        return new Response(JSON.stringify({ error: 'Target user identifier is required.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const { data: wsById } = await adminClient
+        .from('workspaces')
+        .select('id, owner_id, company, domain, plan, status, created_at')
+        .eq('id', targetId)
+        .maybeSingle();
+
+      const resolvedProfileId = wsById?.owner_id || targetId;
+      const { data: targetProfile } = await adminClient
+        .from('profiles')
+        .select('id, email, full_name, company, role, is_owner, status, last_active_at, created_at')
+        .eq('id', resolvedProfileId)
+        .maybeSingle();
+
+      const decision = authorizeAdminAction({
+        actor,
+        action: 'user-telemetry',
+        target: targetProfile
+          ? {
+              id: targetProfile.id,
+              email: targetProfile.email,
+              role: targetProfile.role as AccountRole,
+              isOwner: Boolean(targetProfile.is_owner),
+            }
+          : null,
+      });
+
+      if (!decision.allowed || !targetProfile) {
+        return new Response(JSON.stringify({ error: decision.error || 'Target user not found.' }), {
+          status: decision.status,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const ws =
+        wsById ||
+        (
+          await adminClient
+            .from('workspaces')
+            .select('id, owner_id, company, domain, plan, status, created_at')
+            .eq('owner_id', targetProfile.id)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        ).data;
+
+      const [{ data: userEvents }, { data: userLeads }] = await Promise.all([
+        adminClient
+          .from('analytics_events')
+          .select('id, event_name, section, label, metadata, utm_source, referrer_domain, landing_path, created_at')
+          .eq('user_id', targetProfile.id)
+          .order('created_at', { ascending: false })
+          .limit(500),
+        adminClient
+          .from('leads')
+          .select('id, lead_type, domain, plan, source_section, created_at')
+          .or(
+            ws?.domain
+              ? `email.ilike.${targetProfile.email},domain.ilike.${ws.domain}`
+              : `email.ilike.${targetProfile.email}`
+          )
+          .order('created_at', { ascending: false })
+          .limit(20),
+      ]);
+
+      const events = userEvents ?? [];
+      let totalActions = 0;
+      let pageViews = 0;
+      let ctaClicks = 0;
+      let videoPlays = 0;
+      let videoCompletions = 0;
+      let sandboxClicks = 0;
+      let pricingClicks = 0;
+      let auditsStarted = 0;
+      let auditsCompleted = 0;
+      let liveScansRun = 0;
+      let exportsCount = 0;
+      let signupsStarted = 0;
+      let signupsCompleted = 0;
+      let conversionsCount = 0;
+      const lcpSamples: number[] = [];
+      const sectionCounts = new Map<string, number>();
+      const sourceCounts = new Map<string, number>();
+      const targetCounts = new Map<string, { label: string; section: string; event: string; count: number }>();
+
+      for (const ev of events) {
+        if (ev.event_name === 'web_vital') {
+          const lcpVal = ev.metadata && typeof ev.metadata.value_ms === 'number' ? ev.metadata.value_ms : null;
+          if (ev.label === 'LCP' && lcpVal && lcpVal > 0) lcpSamples.push(Math.round(lcpVal));
+          continue;
+        }
+        totalActions += 1;
+        if (ev.event_name === 'page_view') pageViews += 1;
+        if (
+          ev.event_name === 'hero_cta_click' ||
+          ev.event_name === 'section_conversion' ||
+          ev.event_name === 'dashboard_tab_click' ||
+          ev.event_name === 'platform_filter' ||
+          ev.event_name === 'pricing_interaction' ||
+          ev.event_name === 'interactive_demo_action'
+        ) {
+          ctaClicks += 1;
+        }
+        if (ev.event_name === 'demo_video_play') videoPlays += 1;
+        if (ev.event_name === 'demo_video_complete') videoCompletions += 1;
+        if (ev.event_name === 'interactive_demo_action') sandboxClicks += 1;
+        if (ev.event_name === 'pricing_interaction') pricingClicks += 1;
+        if (ev.event_name === 'free_audit_start') auditsStarted += 1;
+        if (ev.event_name === 'free_audit_complete') auditsCompleted += 1;
+        if (ev.event_name === 'live_audit_run') liveScansRun += 1;
+        if (ev.event_name === 'report_export') exportsCount += 1;
+        if (ev.event_name === 'registration_start') signupsStarted += 1;
+        if (ev.event_name === 'registration_complete') signupsCompleted += 1;
+        if (
+          ev.event_name === 'registration_complete' ||
+          ev.event_name === 'free_audit_complete' ||
+          ev.event_name === 'workspace_setup_saved' ||
+          ev.event_name === 'live_audit_run' ||
+          ev.event_name === 'report_export'
+        ) {
+          conversionsCount += 1;
+        }
+
+        const sec = ev.section || 'general';
+        sectionCounts.set(sec, (sectionCounts.get(sec) ?? 0) + 1);
+
+        const src = ev.utm_source || ev.referrer_domain || 'Direct Visitor';
+        sourceCounts.set(src, (sourceCounts.get(src) ?? 0) + 1);
+
+        const lbl = ev.label || ev.event_name;
+        const tKey = `${ev.event_name}::${sec}::${lbl}`;
+        const existingTarget = targetCounts.get(tKey) ?? {
+          label: lbl,
+          section: sec,
+          event: ev.event_name,
+          count: 0,
+        };
+        existingTarget.count += 1;
+        targetCounts.set(tKey, existingTarget);
+      }
+
+      const convPct =
+        pageViews > 0
+          ? Math.min(100, Math.round((conversionsCount / pageViews) * 1000) / 10)
+          : totalActions > 0
+          ? Math.min(100, Math.round((conversionsCount / totalActions) * 1000) / 10)
+          : 0;
+
+      return new Response(
+        JSON.stringify({
+          user: {
+            profileId: targetProfile.id,
+            workspaceId: ws?.id || targetProfile.id,
+            name: targetProfile.full_name || targetProfile.email,
+            email: targetProfile.email,
+            company: ws?.company || targetProfile.company || targetProfile.email,
+            domain: ws?.domain || 'pending-setup.com',
+            role: targetProfile.role,
+            isOwner: Boolean(targetProfile.is_owner),
+            plan: ws?.plan || 'starter',
+            status: ws?.status || targetProfile.status,
+            createdAt: targetProfile.created_at,
+            lastActiveAt: targetProfile.last_active_at || null,
+          },
+          summary: {
+            totalActions,
+            pageViews,
+            ctaClicks,
+            videoPlays,
+            videoCompletions,
+            sandboxClicks,
+            pricingClicks,
+            auditsStarted,
+            auditsCompleted,
+            liveScansRun,
+            exportsCount,
+            signupsStarted,
+            signupsCompleted,
+            conversionsCount,
+            conversionRatePct: convPct,
+            avgLoadSpeedMs:
+              lcpSamples.length > 0
+                ? Math.round(lcpSamples.reduce((a, b) => a + b, 0) / lcpSamples.length)
+                : null,
+          },
+          topSections: Array.from(sectionCounts.entries())
+            .map(([section, count]) => ({ section, count }))
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 8),
+          topTargets: Array.from(targetCounts.values())
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 12),
+          topSources: Array.from(sourceCounts.entries())
+            .map(([source, count]) => ({ source, count }))
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 6),
+          recentActivity: events
+            .filter((ev) => ev.event_name !== 'web_vital')
+            .slice(0, 80)
+            .map((ev) => ({
+              id: ev.id,
+              event: ev.event_name,
+              section: ev.section,
+              label: ev.label,
+              source: ev.utm_source || ev.referrer_domain || 'Direct Visitor',
+              landingPath: ev.landing_path,
+              timestamp: ev.created_at,
+            })),
+          leads: (userLeads ?? []).map((l) => ({
+            id: l.id,
+            type: l.lead_type === 'audit' ? 'audit' : 'register',
+            domain: l.domain,
+            plan: l.plan,
+            sourceSection: l.source_section,
+            createdAt: l.created_at,
+          })),
+        }),
+        { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     return new Response(JSON.stringify({ error: 'Unsupported console action.' }), {

@@ -23,6 +23,7 @@ interface OnboardingModalProps {
   sourceSection: string;
   onClose: () => void;
   onSupabaseAuthenticated?: (user: ManagedUser) => void;
+  onNotify?: (toast: { title: string; message?: string; variant?: 'success' | 'info' }) => void;
 }
 
 function normalizeUrl(raw: string): string {
@@ -71,15 +72,15 @@ export function OnboardingModal({
   sourceSection,
   onClose,
   onSupabaseAuthenticated,
+  onNotify,
 }: OnboardingModalProps) {
   const supabaseReady = isSupabaseConfigured();
 
   const [mode, setMode] = useState<OnboardingMode>(initialMode);
   const [domainInput, setDomainInput] = useState('');
-  const [workEmail, setWorkEmail] = useState('');
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [fullName, setFullName] = useState('');
-  const [plan, setPlan] = useState(selectedPlan);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoNotice, setInfoNotice] = useState('');
 
@@ -96,7 +97,6 @@ export function OnboardingModal({
   useEffect(() => {
     if (!isOpen) return;
     setMode(initialMode);
-    setPlan(selectedPlan);
     setErrorMsg('');
     setInfoNotice('');
     setPasswordInput('');
@@ -107,7 +107,7 @@ export function OnboardingModal({
     setRegisterSuccess(false);
     setEmailConfirmationPending(false);
     if (initialMode === 'register') {
-      trackEvent('registration_start', { section: sourceSection, label: selectedPlan });
+      trackEvent('registration_start', { section: sourceSection, label: 'starter' });
     }
   }, [isOpen, initialMode, selectedPlan, sourceSection]);
 
@@ -128,17 +128,18 @@ export function OnboardingModal({
     });
   };
 
-  const hydrateAndOpenSupabaseWorkspace = async () => {
+  const hydrateAndOpenSupabaseWorkspace = async (): Promise<ManagedUser | null> => {
     const [profile, workspaces] = await Promise.all([
       fetchCurrentProfile(),
       fetchUserWorkspaces(),
     ]);
     const ws = workspaces[0];
-    if (profile && ws && onSupabaseAuthenticated) {
-      onSupabaseAuthenticated({
+    if (profile && ws) {
+      const userObj: ManagedUser = {
         id: ws.id,
         name: profile.full_name || profile.email,
         email: profile.email,
+        workEmail: profile.work_email || undefined,
         company: ws.company,
         domain: ws.domain,
         role: profile.role,
@@ -149,11 +150,12 @@ export function OnboardingModal({
         auditPagesLimit: ws.audit_pages_limit,
         llmsCount: ws.llms_count,
         createdAt: ws.created_at,
-      });
+      };
+      onSupabaseAuthenticated?.(userObj);
       onClose();
-      return true;
+      return userObj;
     }
-    return false;
+    return null;
   };
 
   const handleGoogleAuth = async (intent: 'register' | 'signin') => {
@@ -221,55 +223,66 @@ export function OnboardingModal({
     setErrorMsg('');
     setInfoNotice('');
 
-    if (!fullName.trim()) {
-      setErrorMsg('Please enter your name.');
+    const cleanName = fullName.trim();
+    const cleanEmail = emailInput.trim().toLowerCase();
+
+    if (!cleanName) {
+      setErrorMsg('Please enter your full name.');
       return;
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(workEmail.trim())) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setErrorMsg('Please enter a valid email address.');
       return;
     }
-    if (!isValidDomainOrUrl(domainInput)) {
-      setErrorMsg('Please enter a valid website domain to monitor.');
-      return;
-    }
-    if (supabaseReady && passwordInput.length < 8) {
+    if (passwordInput.length < 8) {
       setErrorMsg('Please choose a password with at least 8 characters.');
       return;
     }
 
-    const hostname = new URL(normalizeUrl(domainInput)).hostname;
+    const emailHost = cleanEmail.split('@')[1] || 'pending-setup.com';
+    const assignedPlan = 'starter';
     setRegisterSubmitting(true);
     recordLead({
       type: 'register',
-      name: fullName.trim(),
-      email: workEmail.trim(),
-      domain: hostname,
-      plan,
+      name: cleanName,
+      email: cleanEmail,
+      domain: emailHost,
+      plan: assignedPlan,
     });
 
     if (supabaseReady) {
       try {
         const res = await signUpWithSupabase({
-          email: workEmail.trim(),
+          email: cleanEmail,
           password: passwordInput,
-          fullName: fullName.trim(),
-          company: fullName.trim(),
-          domain: hostname,
+          fullName: cleanName,
+          company: cleanName,
         });
         trackEvent('registration_complete', {
           section: sourceSection,
-          label: plan,
+          label: assignedPlan,
         });
         if (res.session) {
-          const opened = await hydrateAndOpenSupabaseWorkspace();
-          if (opened) return;
+          const openedUser = await hydrateAndOpenSupabaseWorkspace();
+          if (openedUser) {
+            onNotify?.({
+              title: `Welcome to AEOBeacon, ${cleanName}!`,
+              message: 'Your Starter ($0 Forever) workspace is ready.',
+              variant: 'success',
+            });
+            return;
+          }
         }
         setEmailConfirmationPending(true);
         setRegisterSuccess(true);
+        onNotify?.({
+          title: `Welcome to AEOBeacon, ${cleanName}!`,
+          message: `Check ${cleanEmail} to confirm your account and open your workspace.`,
+          variant: 'success',
+        });
       } catch (err) {
         setErrorMsg(
-          err instanceof Error ? err.message : 'Unable to create Supabase account right now.'
+          err instanceof Error ? err.message : 'Unable to create your account right now.'
         );
       } finally {
         setRegisterSubmitting(false);
@@ -280,9 +293,14 @@ export function OnboardingModal({
     window.setTimeout(() => {
       setRegisterSubmitting(false);
       setRegisterSuccess(true);
+      onNotify?.({
+        title: `Welcome to AEOBeacon, ${cleanName}!`,
+        message: 'Your Starter ($0 Forever) workspace request has been recorded.',
+        variant: 'success',
+      });
       trackEvent('registration_complete', {
         section: sourceSection,
-        label: plan,
+        label: assignedPlan,
       });
     }, 700);
   };
@@ -291,7 +309,7 @@ export function OnboardingModal({
     e.preventDefault();
     setErrorMsg('');
     setInfoNotice('');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(workEmail.trim()) || !passwordInput) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailInput.trim()) || !passwordInput) {
       setErrorMsg('Enter your account email and password.');
       return;
     }
@@ -303,10 +321,16 @@ export function OnboardingModal({
     }
     setRegisterSubmitting(true);
     try {
-      await signInWithSupabase(workEmail.trim(), passwordInput);
-      const opened = await hydrateAndOpenSupabaseWorkspace();
-      if (!opened) {
+      await signInWithSupabase(emailInput.trim(), passwordInput);
+      const openedUser = await hydrateAndOpenSupabaseWorkspace();
+      if (!openedUser) {
         setErrorMsg('Signed in, but no active workspace was found for this account.');
+      } else {
+        onNotify?.({
+          title: `Welcome back, ${openedUser.name}!`,
+          message: 'You are now signed in to your AEOBeacon workspace.',
+          variant: 'success',
+        });
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid email or password.');
@@ -318,8 +342,8 @@ export function OnboardingModal({
   const handlePasswordReset = async () => {
     setErrorMsg('');
     setInfoNotice('');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(workEmail.trim())) {
-      setErrorMsg('Enter your email above first, then click Forgot Password.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailInput.trim())) {
+      setErrorMsg('Enter your email above first, then click Forgot password.');
       return;
     }
     if (!supabaseReady) {
@@ -327,7 +351,7 @@ export function OnboardingModal({
       return;
     }
     try {
-      await sendPasswordResetEmail(workEmail.trim());
+      await sendPasswordResetEmail(emailInput.trim());
       setInfoNotice('Password reset link sent to your email.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send reset email.');
@@ -355,7 +379,7 @@ export function OnboardingModal({
                 setMode('register');
                 setErrorMsg('');
                 setInfoNotice('');
-                trackEvent('registration_start', { section: 'modal_tab', label: plan });
+                trackEvent('registration_start', { section: 'modal_tab', label: 'starter' });
               }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 mode === 'register' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
@@ -494,23 +518,12 @@ export function OnboardingModal({
                       <button
                         type="button"
                         onClick={() => {
-                          setPlan('growth');
                           setMode('register');
                         }}
                         className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg whitespace-nowrap cursor-pointer"
                       >
-                        <span>Start 14-Day Growth Trial ($38/mo)</span>
+                        <span>Start Free Account</span>
                         <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlan('starter');
-                          setMode('register');
-                        }}
-                        className="px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#111A36] hover:bg-[#1A264B] border border-slate-700 rounded-lg whitespace-nowrap cursor-pointer"
-                      >
-                        Save with Free Starter ($0)
                       </button>
                     </div>
                   </div>
@@ -554,15 +567,15 @@ export function OnboardingModal({
               <form onSubmit={handleSignIn} className="space-y-3.5">
                 <div className="space-y-1">
                   <label htmlFor="signin-email" className="text-xs font-medium text-slate-300">
-                    Work email
+                    Email
                   </label>
                   <input
                     id="signin-email"
                     type="email"
                     required
-                    value={workEmail}
-                    onChange={(e) => setWorkEmail(e.target.value)}
-                    placeholder="alex@company.com"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="you@example.com"
                     className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -633,21 +646,21 @@ export function OnboardingModal({
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <h2 id="onboarding-modal-title" className="font-display text-2xl font-bold text-white">
-                {emailConfirmationPending ? 'Confirm Your Email to Sign In' : 'Workspace Request Recorded'}
+                {emailConfirmationPending ? 'Confirm Your Email to Sign In' : 'Starter Workspace Ready'}
               </h2>
               <p className="text-sm text-slate-300 max-w-md mx-auto leading-relaxed">
                 {emailConfirmationPending ? (
                   <>
-                    We sent a verification link to <span className="text-white font-semibold">{workEmail}</span>.
-                    Once confirmed, your <span className="text-teal-300 font-semibold">Starter</span> workspace for{' '}
-                    <span className="font-mono text-white">{normalizedDomain}</span> will open automatically.
+                    We sent a verification link to{' '}
+                    <span className="text-white font-semibold">{emailInput.trim()}</span>. Once
+                    confirmed, your <span className="text-teal-300 font-semibold">Starter ($0 Forever)</span>{' '}
+                    workspace will open—you can add your website domain anytime inside your dashboard.
                   </>
                 ) : (
                   <>
-                    Thank you, <span className="font-semibold text-white">{fullName}</span>. Your{' '}
-                    <span className="font-semibold text-teal-300">{plan}</span> workspace preview for{' '}
-                    <span className="font-mono text-white">{normalizedDomain}</span> is ready. Look for
-                    confirmation details at <span className="text-white">{workEmail}</span>.
+                    Thank you, <span className="font-semibold text-white">{fullName.trim()}</span>. Your{' '}
+                    <span className="font-semibold text-teal-300">Starter ($0 Forever)</span> workspace is ready.
+                    Look for confirmation details at <span className="text-white">{emailInput.trim()}</span>.
                   </>
                 )}
               </p>
@@ -666,8 +679,7 @@ export function OnboardingModal({
                   Start Free with AEOBeacon
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Monitor AI visibility, compare competitors, and audit your site—no credit card or
-                  sales call required.
+                  Launch on Starter ($0 Forever) in seconds—add your website domain later inside your dashboard.
                 </p>
               </div>
 
@@ -689,90 +701,57 @@ export function OnboardingModal({
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-slate-800" />
                 <span className="px-3 text-[11px] text-slate-500 uppercase tracking-wider">
-                  or sign up with work email
+                  or sign up with email
                 </span>
                 <div className="flex-grow border-t border-slate-800" />
               </div>
 
               <form onSubmit={handleRegister} className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="space-y-1">
-                    <label htmlFor="reg-name" className="text-xs font-medium text-slate-300">
-                      Full name
-                    </label>
-                    <input
-                      id="reg-name"
-                      type="text"
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Alex Rivera"
-                      className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="reg-email" className="text-xs font-medium text-slate-300">
-                      Work email
-                    </label>
-                    <input
-                      id="reg-email"
-                      type="email"
-                      value={workEmail}
-                      onChange={(e) => setWorkEmail(e.target.value)}
-                      placeholder="alex@company.com"
-                      className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
+                <div className="space-y-1">
+                  <label htmlFor="reg-name" className="text-xs font-medium text-slate-300">
+                    Full name
+                  </label>
+                  <input
+                    id="reg-name"
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="Alex Rivera"
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="space-y-1">
-                    <label htmlFor="reg-domain" className="text-xs font-medium text-slate-300">
-                      Website domain
-                    </label>
-                    <input
-                      id="reg-domain"
-                      type="text"
-                      value={domainInput}
-                      onChange={(e) => setDomainInput(e.target.value)}
-                      placeholder="company.com"
-                      className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="reg-plan" className="text-xs font-medium text-slate-300">
-                      Plan selection
-                    </label>
-                    <select
-                      id="reg-plan"
-                      value={plan}
-                      onChange={(e) => setPlan(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
-                    >
-                      <option value="starter">Starter ($0 Forever)</option>
-                      <option value="growth">Growth ($38/mo annual · 14-Day Free Trial)</option>
-                      <option value="agency">Scale &amp; Agency ($118/mo annual)</option>
-                      <option value="enterprise">Enterprise Custom</option>
-                    </select>
-                  </div>
+                <div className="space-y-1">
+                  <label htmlFor="reg-email" className="text-xs font-medium text-slate-300">
+                    Email
+                  </label>
+                  <input
+                    id="reg-email"
+                    type="email"
+                    required
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
                 </div>
 
-                {supabaseReady && (
-                  <div className="space-y-1">
-                    <label htmlFor="reg-password" className="text-xs font-medium text-slate-300">
-                      Create account password (min 8 characters)
-                    </label>
-                    <input
-                      id="reg-password"
-                      type="password"
-                      required
-                      minLength={8}
-                      value={passwordInput}
-                      onChange={(e) => setPasswordInput(e.target.value)}
-                      placeholder="At least 8 characters"
-                      className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-                )}
+                <div className="space-y-1">
+                  <label htmlFor="reg-password" className="text-xs font-medium text-slate-300">
+                    Password (min 8 characters)
+                  </label>
+                  <input
+                    id="reg-password"
+                    type="password"
+                    required
+                    minLength={8}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="At least 8 characters"
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
 
                 {errorMsg && <p className="text-xs text-red-400">{errorMsg}</p>}
                 {infoNotice && <p className="text-xs text-teal-300">{infoNotice}</p>}
@@ -786,7 +765,7 @@ export function OnboardingModal({
                     {registerSubmitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Creating workspace...</span>
+                        <span>Creating Starter workspace...</span>
                       </>
                     ) : (
                       <>

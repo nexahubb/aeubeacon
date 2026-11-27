@@ -507,6 +507,31 @@ describe('4. PostgreSQL Schema & RLS Security Invariants (0001_initial_schema.sq
     assert.equal(sql.includes("bucket_id = 'workspace-reports'"), true);
     assert.equal(sql.includes('uidx_single_owner_profile'), true);
   });
+
+  it('locks single-shot exclusive owner setup RPCs with advisory lock and anon revocation (0004_owner_setup.sql)', () => {
+    const setupSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0004_owner_setup.sql'),
+      'utf8'
+    );
+    assert.equal(setupSql.includes("pg_advisory_xact_lock(hashtext('aeobeacon_initial_owner_claim'))"), true);
+    assert.equal(setupSql.includes('REVOKE ALL ON FUNCTION public.claim_initial_owner() FROM PUBLIC, anon;'), true);
+    assert.equal(setupSql.includes('REVOKE ALL ON FUNCTION public.get_owner_setup_status() FROM PUBLIC, anon;'), true);
+    assert.equal(setupSql.includes('SET search_path = public, auth'), true);
+  });
+
+  it('permanently closes initial owner claim and restricts per-user telemetry RPCs (0005_lock_owner_and_user_telemetry.sql)', () => {
+    const lockSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0005_lock_owner_and_user_telemetry.sql'),
+      'utf8'
+    );
+    assert.equal(lockSql.includes('Initial platform OWNER setup is permanently closed.'), true);
+    assert.equal(lockSql.includes('REVOKE ALL ON FUNCTION public.claim_initial_owner() FROM PUBLIC, anon, authenticated;'), true);
+    assert.equal(lockSql.includes('REVOKE ALL ON FUNCTION public.get_owner_setup_status() FROM PUBLIC, anon, authenticated;'), true);
+    assert.equal(lockSql.includes('REVOKE ALL ON FUNCTION public.get_all_users_telemetry_summary() FROM PUBLIC, anon;'), true);
+    assert.equal(lockSql.includes('REVOKE ALL ON FUNCTION public.get_user_telemetry_preview(UUID) FROM PUBLIC, anon;'), true);
+    assert.equal(lockSql.includes('IF NOT public.is_admin() THEN'), true);
+    assert.equal(lockSql.includes('v_uid UUID := auth.uid();'), true);
+  });
 });
 
 describe('5. Frontend Secret Exposure & Vercel/Bun Integrity Check', () => {

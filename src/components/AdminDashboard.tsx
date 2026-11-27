@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   Users,
@@ -22,21 +22,26 @@ import {
   UserMinus,
   Smartphone,
   TrendingUp,
+  Eye,
 } from 'lucide-react';
 import {
   callAdminConsole,
   enrollOwnerTotpMfa,
+  fetchAllUsersTelemetrySummary,
+  fetchUserTelemetryPreview,
   subscribeToAdminRealtime,
   verifyOwnerTotpChallenge,
 } from '../lib/supabaseApi';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import { OwnerBiSection } from './OwnerBiSection';
+import { UserTelemetryModal } from './UserTelemetryModal';
 import type {
   AdminOverviewData,
   AdminSessionUser,
   ManagedUser,
   PlanTier,
   SiteConfig,
+  UserTelemetryPreview,
 } from '../types/admin';
 
 interface AdminDashboardProps {
@@ -74,6 +79,20 @@ function formatEventPlainEnglish(eventName: string, label: string): string {
       return `Opened signup form${label ? ` (${label})` : ''}`;
     case 'registration_complete':
       return `Completed signup${label ? ` (${label})` : ''}`;
+    case 'user_signed_in':
+      return `User signed in${label ? ` (${label})` : ''}`;
+    case 'dashboard_tab_click':
+      return `Opened dashboard tab${label ? ` (${label})` : ''}`;
+    case 'platform_filter':
+      return `Filtered AI engine${label ? ` (${label})` : ''}`;
+    case 'live_audit_run':
+      return `Ran live AEO scan${label ? ` (${label})` : ''}`;
+    case 'report_export':
+      return `Exported workspace CSV${label ? ` (${label})` : ''}`;
+    case 'workspace_setup_saved':
+      return `Saved workspace domain${label ? ` (${label})` : ''}`;
+    case 'optimization_task_toggled':
+      return `Updated optimization task${label ? ` (${label})` : ''}`;
     default:
       return eventName.replace(/_/g, ' ');
   }
@@ -106,6 +125,13 @@ export function AdminDashboard({
   const [savingUserId, setSavingUserId] = useState<string | null>(null);
   const [enteringUserId, setEnteringUserId] = useState<string | null>(null);
   const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+
+  // Individual user telemetry modal state
+  const [previewUserTarget, setPreviewUserTarget] = useState<ManagedUser | null>(null);
+  const [previewTelemetry, setPreviewTelemetry] = useState<UserTelemetryPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
 
   // Create customer form
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -135,57 +161,82 @@ export function AdminDashboard({
   const activeSession = data?.currentUser ?? sessionUser;
   const isOwner = activeSession.isOwner || activeSession.role === 'OWNER';
 
+  const onSessionUpdatedRef = useRef(onSessionUpdated);
+  onSessionUpdatedRef.current = onSessionUpdated;
+  const onLockSessionRef = useRef(onLockSession);
+  onLockSessionRef.current = onLockSession;
+  const inFlightOverviewRef = useRef(false);
+  const didInitialLoadRef = useRef(false);
+
   const showNotice = useCallback((msg: string) => {
     setFeedback(msg);
     window.setTimeout(() => setFeedback(''), 4000);
   }, []);
 
-  const hydrateOverview = useCallback(
-    (overview: AdminOverviewData) => {
-      setData(overview);
-      setConfigDraft(overview.siteConfig);
-      if (overview.currentUser) {
-        onSessionUpdated(overview.currentUser);
-      }
-      const drafts: Record<string, EditableUserDraft> = {};
-      for (const u of overview.users) {
-        drafts[u.id] = {
-          plan: u.plan,
-          status: u.status,
-          promptsPerWeekLimit: u.promptsPerWeekLimit,
-          auditPagesLimit: u.auditPagesLimit,
-          llmsCount: u.llmsCount,
-        };
-      }
-      setUserDrafts(drafts);
-    },
-    [onSessionUpdated]
-  );
+  const hydrateOverview = useCallback((overview: AdminOverviewData) => {
+    didInitialLoadRef.current = true;
+    setData(overview);
+    setConfigDraft(overview.siteConfig);
+    if (overview.currentUser) {
+      onSessionUpdatedRef.current(overview.currentUser);
+    }
+    const drafts: Record<string, EditableUserDraft> = {};
+    for (const u of overview.users) {
+      drafts[u.id] = {
+        plan: u.plan,
+        status: u.status,
+        promptsPerWeekLimit: u.promptsPerWeekLimit,
+        auditPagesLimit: u.auditPagesLimit,
+        llmsCount: u.llmsCount,
+      };
+    }
+    setUserDrafts(drafts);
+  }, []);
 
   const handleConsoleError = useCallback(
     (status: number, error?: string, code?: string, fallback = 'Request failed.') => {
       if (status === 401 || code === 'MFA_REQUIRED' || code === 'MFA_ENROLLMENT_REQUIRED') {
-        onLockSession();
+        onLockSessionRef.current();
         return;
       }
       setErrorMsg(error || fallback);
     },
-    [onLockSession]
+    []
   );
 
   const fetchOverview = useCallback(async () => {
-    setLoading(true);
+    if (inFlightOverviewRef.current) return;
+    inFlightOverviewRef.current = true;
+    if (!didInitialLoadRef.current) {
+      setLoading(true);
+    }
     setErrorMsg('');
     try {
-      const res = await callAdminConsole<AdminOverviewData>('overview');
+      const [res, rpcTelemetryMap] = await Promise.all([
+        callAdminConsole<AdminOverviewData>('overview'),
+        fetchAllUsersTelemetrySummary(),
+      ]);
       if (!res.data) {
         handleConsoleError(res.status, res.error, res.code, 'Failed to load console overview.');
         return;
       }
-      hydrateOverview(res.data);
+      const mergedOverview: AdminOverviewData = {
+        ...res.data,
+        users: res.data.users.map((u) => {
+          const lookupId = u.profileId || u.id;
+          const rpcRollup = rpcTelemetryMap[lookupId];
+          if (!rpcRollup) return u;
+          if (!u.telemetry || rpcRollup.totalActions >= u.telemetry.totalActions) {
+            return { ...u, telemetry: rpcRollup };
+          }
+          return u;
+        }),
+      };
+      hydrateOverview(mergedOverview);
     } catch {
       setErrorMsg('Unable to communicate with Supabase Edge console.');
     } finally {
+      inFlightOverviewRef.current = false;
       setLoading(false);
     }
   }, [handleConsoleError, hydrateOverview]);
@@ -196,10 +247,17 @@ export function AdminDashboard({
 
   useEffect(() => {
     if (!data?.supabaseConnected || !isSupabaseConfigured()) return;
+    let debounceTimer: number | undefined;
     const unsubscribe = subscribeToAdminRealtime(() => {
-      void fetchOverview();
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void fetchOverview();
+      }, 1500);
     });
-    return unsubscribe;
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      unsubscribe();
+    };
   }, [data?.supabaseConnected, fetchOverview]);
 
   const handleClearAnalytics = async () => {
@@ -294,15 +352,34 @@ export function AdminDashboard({
     }
   };
 
+  const handleOpenTelemetryPreview = async (user: ManagedUser) => {
+    setPreviewUserTarget(user);
+    setPreviewTelemetry(null);
+    setPreviewError('');
+    setPreviewLoading(true);
+    try {
+      const detail = await fetchUserTelemetryPreview(user.profileId || user.id);
+      setPreviewTelemetry(detail);
+    } catch (err) {
+      setPreviewError(
+        err instanceof Error ? err.message : 'Unable to load individual telemetry for this user.'
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const handleDeleteUser = async (user: ManagedUser) => {
     if (!isOwner || user.isOwner) return;
     setErrorMsg('');
     try {
-      const res = await callAdminConsole('delete-user', { id: user.id });
+      const targetId = user.profileId || user.id;
+      const res = await callAdminConsole('delete-user', { id: targetId });
       if (res.error) {
         handleConsoleError(res.status, res.error, res.code, 'Unable to remove workspace.');
         return;
       }
+      setConfirmDeleteUserId(null);
       await fetchOverview();
       showNotice(`Removed account ${user.email}.`);
     } catch {
@@ -377,6 +454,10 @@ export function AdminDashboard({
       }
       setAppointEmailInput('');
       await fetchOverview();
+      if (previewUserTarget && (previewUserTarget.profileId || previewUserTarget.id) === target.id) {
+        const refreshed = await fetchUserTelemetryPreview(target.id).catch(() => null);
+        if (refreshed) setPreviewTelemetry(refreshed);
+      }
       showNotice(
         target.nextRole === 'ADMIN'
           ? `Appointed ${target.email} as Administrator.`
@@ -648,7 +729,7 @@ export function AdminDashboard({
           })}
         </div>
 
-        {loading ? (
+        {loading && !data ? (
           <div className="py-16 flex items-center justify-center gap-3 text-sm text-slate-400">
             <Loader2 className="w-5 h-5 animate-spin text-blue-400" />
             <span>Loading governance console...</span>
@@ -753,7 +834,7 @@ export function AdminDashboard({
                 )}
 
                 <div className="rounded-xl bg-[#0B1224] border border-slate-800 overflow-x-auto">
-                  <table className="w-full text-left border-collapse min-w-[960px]">
+                  <table className="w-full text-left border-collapse min-w-[1080px]">
                     <thead>
                       <tr className="border-b border-slate-800 text-[11px] font-semibold text-slate-400">
                         <th className="py-3 px-4">Workspace &amp; Role</th>
@@ -762,6 +843,7 @@ export function AdminDashboard({
                         <th className="py-3 px-3">Audit Pages</th>
                         <th className="py-3 px-3">LLMs</th>
                         <th className="py-3 px-3">Status</th>
+                        <th className="py-3 px-3">Activity &amp; Conv %</th>
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
@@ -909,8 +991,23 @@ export function AdminDashboard({
                               </select>
                             </td>
 
+                            <td className="py-3.5 px-3">
+                              <div className="space-y-0.5">
+                                <div className="font-mono text-xs text-white tabular-nums">
+                                  {u.telemetry?.totalActions ?? 0} actions ·{' '}
+                                  <span className="text-teal-300">
+                                    {u.telemetry?.conversionRatePct ?? 0}%
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-400 tabular-nums">
+                                  {u.telemetry?.ctaClicks ?? 0} clicks ·{' '}
+                                  {u.telemetry?.conversionsCount ?? 0} conv
+                                </div>
+                              </div>
+                            </td>
+
                             <td className="py-3.5 px-4 text-right">
-                              <div className="inline-flex items-center justify-end gap-2">
+                              <div className="inline-flex items-center justify-end gap-1.5">
                                 {dirty && !isProtectedFromAdmin && (
                                   <button
                                     type="button"
@@ -922,13 +1019,24 @@ export function AdminDashboard({
                                   </button>
                                 )}
 
+                                {(!u.isOwner || isOwner) && !(u.role === 'ADMIN' && !isOwner && u.email !== activeSession.email) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenTelemetryPreview(u)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-[#060B19] hover:bg-[#111A36] text-teal-300 border border-slate-700 hover:border-teal-500/50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Stats</span>
+                                  </button>
+                                )}
+
                                 {isOwner && !u.isOwner && (
                                   <button
                                     type="button"
-                                    disabled={updatingRoleId === u.id}
+                                    disabled={updatingRoleId === (u.profileId || u.id)}
                                     onClick={() =>
                                       handleToggleAdminRole({
-                                        id: u.id,
+                                        id: u.profileId || u.id,
                                         email: u.email,
                                         nextRole: u.role === 'ADMIN' ? 'CUSTOMER' : 'ADMIN',
                                       })
@@ -958,24 +1066,44 @@ export function AdminDashboard({
                                     type="button"
                                     onClick={() => handleEnterAsUser(u.id)}
                                     disabled={enteringUserId === u.id}
-                                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-blue-600/20 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-blue-600/20 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                                   >
                                     <span>
-                                      {enteringUserId === u.id ? 'Opening...' : 'Enter as User'}
+                                      {enteringUserId === u.id ? 'Opening...' : 'Workspace'}
                                     </span>
                                     <ArrowRight className="w-3 h-3" />
                                   </button>
                                 )}
 
                                 {isOwner && !u.isOwner && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteUser(u)}
-                                    aria-label={`Delete ${u.email}`}
-                                    className="p-1.5 text-slate-400 hover:text-red-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                  confirmDeleteUserId === u.id ? (
+                                    <div className="inline-flex items-center gap-1 bg-red-950/60 border border-red-700/60 rounded-md px-1.5 py-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteUser(u)}
+                                        className="px-2 py-0.5 text-[11px] font-semibold bg-red-600 hover:bg-red-500 text-white rounded cursor-pointer"
+                                      >
+                                        Confirm
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteUserId(null)}
+                                        className="px-1.5 py-0.5 text-[11px] text-slate-300 hover:text-white cursor-pointer"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteUserId(u.id)}
+                                      aria-label={`Remove ${u.email}`}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-300 bg-[#060B19] hover:bg-red-950/50 border border-slate-700 hover:border-red-700/60 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Remove</span>
+                                    </button>
+                                  )
                                 )}
                               </div>
                             </td>
@@ -1725,6 +1853,26 @@ export function AdminDashboard({
           </>
         )}
       </div>
+
+      <UserTelemetryModal
+        isOpen={Boolean(previewUserTarget)}
+        loading={previewLoading}
+        errorMsg={previewError}
+        preview={previewTelemetry}
+        targetUser={previewUserTarget}
+        isOwner={isOwner}
+        onClose={() => {
+          setPreviewUserTarget(null);
+          setPreviewTelemetry(null);
+          setPreviewError('');
+        }}
+        onToggleAdminRole={handleToggleAdminRole}
+        onEnterWorkspace={(workspaceId) => {
+          setPreviewUserTarget(null);
+          void handleEnterAsUser(workspaceId);
+        }}
+        onRemoveUser={handleDeleteUser}
+      />
     </div>
   );
 }

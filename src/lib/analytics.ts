@@ -1,3 +1,5 @@
+import { getSupabaseClient } from './supabaseClient';
+
 export type AnalyticsEventName =
   | 'page_view'
   | 'hero_cta_click'
@@ -10,6 +12,13 @@ export type AnalyticsEventName =
   | 'registration_complete'
   | 'pricing_interaction'
   | 'section_conversion'
+  | 'dashboard_tab_click'
+  | 'platform_filter'
+  | 'live_audit_run'
+  | 'report_export'
+  | 'workspace_setup_saved'
+  | 'optimization_task_toggled'
+  | 'user_signed_in'
   | 'web_vital';
 
 export interface AttributionContext {
@@ -31,6 +40,25 @@ export interface TrackedEvent {
 
 const STORAGE_KEY = 'aeobeacon_analytics_events';
 const ATTRIBUTION_KEY = 'aeobeacon_attribution';
+const SESSION_ID_KEY = 'aeobeacon_session_id';
+
+export function getAnalyticsSessionId(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const existing = window.sessionStorage.getItem(SESSION_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '')
+        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+    window.sessionStorage.setItem(SESSION_ID_KEY, generated);
+    return generated;
+  } catch {
+    return '';
+  }
+}
 
 function getAttribution(): AttributionContext {
   if (typeof window === 'undefined') {
@@ -80,6 +108,64 @@ function getAttribution(): AttributionContext {
   }
 }
 
+async function dispatchTelemetry(entry: TrackedEvent, sessionId: string): Promise<void> {
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (!supabaseUrl || !supabaseKey) return;
+
+  const client = getSupabaseClient();
+  let accessToken: string | null = null;
+
+  if (client) {
+    try {
+      const { data: sessionData } = await client.auth.getSession();
+      accessToken = sessionData.session?.access_token ?? null;
+      if (accessToken) {
+        const { error: rpcErr } = await client.rpc('record_user_event', {
+          p_event_name: entry.event,
+          p_section: entry.section || 'general',
+          p_label: entry.label || '',
+          p_metadata: entry.metadata ?? {},
+          p_session_id: sessionId || null,
+          p_utm_source: entry.attribution.utm_source,
+          p_utm_medium: entry.attribution.utm_medium,
+          p_utm_campaign: entry.attribution.utm_campaign,
+          p_referrer_domain: entry.attribution.referrer_domain,
+          p_landing_path: entry.attribution.landing_path,
+        });
+        if (!rpcErr) {
+          return;
+        }
+      }
+    } catch {
+      // Fall through to Edge Function ingestion
+    }
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: supabaseKey,
+  };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
+  await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
+    method: 'POST',
+    headers,
+    keepalive: true,
+    body: JSON.stringify({
+      action: 'analytics',
+      sessionId,
+      ...entry,
+    }),
+  });
+}
+
 export function trackEvent(
   event: AnalyticsEventName,
   payload?: {
@@ -90,6 +176,7 @@ export function trackEvent(
 ): void {
   if (typeof window === 'undefined') return;
 
+  const sessionId = getAnalyticsSessionId();
   const entry: TrackedEvent = {
     event,
     section: payload?.section,
@@ -108,29 +195,9 @@ export function trackEvent(
     // Ignore storage quota or private-mode restrictions
   }
 
-  // Automatic Supabase Edge Function analytics forwarding (non-blocking)
-  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
-  const supabaseKey = (
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-  if (supabaseUrl && supabaseKey) {
-    fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: supabaseKey,
-      },
-      keepalive: true,
-      body: JSON.stringify({
-        action: 'analytics',
-        ...entry,
-      }),
-    }).catch(() => {
-      // Non-blocking background telemetry
-    });
-  }
+  void dispatchTelemetry(entry, sessionId).catch(() => {
+    // Non-blocking background telemetry
+  });
 
   const win = window as unknown as { dataLayer?: Array<Record<string, unknown>> };
   if (Array.isArray(win.dataLayer)) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   TrendingUp,
   Users,
@@ -114,11 +114,16 @@ export function OwnerBiSection({
   const [savingEvent, setSavingEvent] = useState(false);
 
   const customerWorkspaces = users.filter((u) => !u.isOwner && u.role === 'CUSTOMER');
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const inFlightBiRef = useRef(false);
 
   const fetchBiReport = useCallback(
     async (nextPreset: DateRangePreset, startStr?: string, endStr?: string) => {
+      if (inFlightBiRef.current) return;
+      inFlightBiRef.current = true;
       setLoading(true);
-      onError('');
+      onErrorRef.current('');
       try {
         const res = await callAdminConsole<{ report: BusinessIntelligenceReport }>('bi-report', {
           dateRangePreset: nextPreset,
@@ -126,17 +131,18 @@ export function OwnerBiSection({
           endDate: endStr,
         });
         if (!res.data?.report) {
-          onError(res.error || 'Failed to compute Business Intelligence report.');
+          onErrorRef.current(res.error || 'Failed to compute Business Intelligence report.');
           return;
         }
         setReport(res.data.report);
       } catch {
-        onError('Network error loading Business Intelligence report.');
+        onErrorRef.current('Network error loading Business Intelligence report.');
       } finally {
+        inFlightBiRef.current = false;
         setLoading(false);
       }
     },
-    [onError]
+    []
   );
 
   useEffect(() => {

@@ -240,6 +240,8 @@ CREATE INDEX IF NOT EXISTS idx_leads_created_at ON public.leads(created_at DESC)
 -- 3l. Landing & Funnel Analytics Events (Write-only from public, read-only for Admin/Owner)
 CREATE TABLE IF NOT EXISTS public.analytics_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE,
+  session_id TEXT,
   event_name TEXT NOT NULL CHECK (char_length(event_name) BETWEEN 1 AND 64),
   section TEXT NOT NULL DEFAULT 'general' CHECK (char_length(section) <= 80),
   label TEXT NOT NULL DEFAULT '' CHECK (char_length(label) <= 120),
@@ -254,6 +256,8 @@ CREATE TABLE IF NOT EXISTS public.analytics_events (
 
 CREATE INDEX IF NOT EXISTS idx_analytics_created_at ON public.analytics_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_analytics_event_name ON public.analytics_events(event_name);
+CREATE INDEX IF NOT EXISTS idx_analytics_user_created ON public.analytics_events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_analytics_session_created ON public.analytics_events(session_id, created_at DESC);
 
 -- 3m. Public Site Settings (Strictly non-sensitive UI banner & public pricing display only — NO emails/credentials)
 CREATE TABLE IF NOT EXISTS public.public_site_settings (
@@ -419,7 +423,7 @@ AS $$
   ) = 'service_role'
   OR (
     NULLIF(current_setting('request.jwt.claims', true), '') IS NULL
-    AND session_user IN ('postgres', 'supabase_admin')
+    AND session_user IN ('postgres', 'supabase_admin', 'supabase_auth_admin')
   );
 $$;
 
@@ -560,13 +564,26 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_internal_signup BOOLEAN := (current_setting('aeobeacon.internal_signup', true) = '1');
 BEGIN
   IF public.is_service_role() OR public.is_owner() THEN
     RETURN NEW;
   END IF;
 
   IF TG_OP = 'INSERT' THEN
-    -- Any customer self-created workspace is strictly forced to Starter defaults
+    -- Any customer self-created or internal-signup workspace is strictly forced to Starter defaults
+    IF v_internal_signup AND NEW.owner_id IS NOT NULL THEN
+      NEW.plan := 'starter';
+      NEW.status := 'active';
+      NEW.prompts_per_week_limit := 5;
+      NEW.audit_pages_limit := 15;
+      NEW.llms_count := 2;
+      NEW.audit_runs_used_month := 0;
+      NEW.billing_permissions := '{}'::jsonb;
+      RETURN NEW;
+    END IF;
+
     NEW.owner_id := auth.uid();
     NEW.plan := 'starter';
     NEW.status := 'active';
@@ -721,6 +738,89 @@ GRANT EXECUTE ON FUNCTION public.owner_mfa_satisfied() TO authenticated, service
 REVOKE ALL ON FUNCTION public.owner_set_user_role(UUID, public.account_role) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.owner_set_user_role(UUID, public.account_role) TO authenticated, service_role;
 
+-- Authenticated per-user telemetry recording & session attribution
+CREATE OR REPLACE FUNCTION public.record_user_event(
+  p_event_name TEXT,
+  p_section TEXT DEFAULT 'general',
+  p_label TEXT DEFAULT '',
+  p_metadata JSONB DEFAULT '{}'::jsonb,
+  p_session_id TEXT DEFAULT NULL,
+  p_utm_source TEXT DEFAULT NULL,
+  p_utm_medium TEXT DEFAULT NULL,
+  p_utm_campaign TEXT DEFAULT NULL,
+  p_referrer_domain TEXT DEFAULT NULL,
+  p_landing_path TEXT DEFAULT '/'
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_event TEXT;
+  v_section TEXT;
+  v_label TEXT;
+  v_path TEXT;
+  v_session TEXT;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required.';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = v_uid) THEN
+    RETURN;
+  END IF;
+  v_event := LEFT(COALESCE(NULLIF(regexp_replace(TRIM(p_event_name), '[<>\u0000-\u001F\u007F]', '', 'g'), ''), 'interaction'), 64);
+  v_section := LEFT(COALESCE(NULLIF(regexp_replace(TRIM(p_section), '[<>\u0000-\u001F\u007F]', '', 'g'), ''), 'general'), 80);
+  v_label := LEFT(COALESCE(regexp_replace(TRIM(p_label), '[<>\u0000-\u001F\u007F]', '', 'g'), ''), 120);
+  v_path := LEFT(COALESCE(NULLIF(regexp_replace(TRIM(p_landing_path), '[<>\u0000-\u001F\u007F]', '', 'g'), ''), '/'), 160);
+  v_session := NULLIF(LEFT(regexp_replace(TRIM(COALESCE(p_session_id, '')), '[^a-zA-Z0-9_-]', '', 'g'), 64), '');
+
+  INSERT INTO public.analytics_events (
+    user_id, session_id, event_name, section, label, metadata,
+    utm_source, utm_medium, utm_campaign, referrer_domain, landing_path
+  ) VALUES (
+    v_uid, v_session, v_event, v_section, v_label, COALESCE(p_metadata, '{}'::jsonb),
+    NULLIF(LEFT(TRIM(COALESCE(p_utm_source, '')), 80), ''),
+    NULLIF(LEFT(TRIM(COALESCE(p_utm_medium, '')), 80), ''),
+    NULLIF(LEFT(TRIM(COALESCE(p_utm_campaign, '')), 80), ''),
+    NULLIF(LEFT(TRIM(COALESCE(p_referrer_domain, '')), 120), ''),
+    v_path
+  );
+
+  UPDATE public.profiles SET last_active_at = NOW() WHERE id = v_uid;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.link_session_events_to_user(p_session_id TEXT)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_session TEXT;
+  v_updated INTEGER := 0;
+BEGIN
+  IF v_uid IS NULL THEN RETURN 0; END IF;
+  v_session := NULLIF(LEFT(regexp_replace(TRIM(COALESCE(p_session_id, '')), '[^a-zA-Z0-9_-]', '', 'g'), 64), '');
+  IF v_session IS NULL THEN RETURN 0; END IF;
+
+  UPDATE public.analytics_events
+     SET user_id = v_uid
+   WHERE user_id IS NULL AND session_id = v_session AND created_at > NOW() - INTERVAL '4 hours';
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  UPDATE public.profiles SET last_active_at = NOW() WHERE id = v_uid;
+  RETURN v_updated;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_user_event(TEXT, TEXT, TEXT, JSONB, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_user_event(TEXT, TEXT, TEXT, JSONB, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.link_session_events_to_user(TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.link_session_events_to_user(TEXT) TO authenticated, service_role;
+
 -- Automatically create CUSTOMER profile, customer billing row, and Starter workspace on signup
 -- Note: NEVER auto-promotes to admin/owner from public site settings; only if NO OWNER exists yet
 -- and an explicit migration/owner bootstrap is configured.
@@ -728,44 +828,82 @@ CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 DECLARE
+  v_meta JSONB := COALESCE(NEW.raw_user_meta_data, '{}'::jsonb);
+  v_email TEXT;
   v_company TEXT;
   v_domain TEXT;
   v_full_name TEXT;
-  v_profile_role public.account_role := 'CUSTOMER';
-  v_is_owner BOOLEAN := FALSE;
+  v_acq_source TEXT;
+  v_acq_campaign TEXT;
+  v_workspace_id UUID;
 BEGIN
-  v_full_name := COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'full_name'), ''), split_part(NEW.email, '@', 1));
-  v_company := COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'company'), ''), v_full_name);
-  v_domain := LOWER(COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'domain'), ''), split_part(NEW.email, '@', 2)));
+  PERFORM set_config('aeobeacon.internal_signup', '1', true);
 
-  INSERT INTO public.profiles (id, email, full_name, company, role, is_owner, status)
-  VALUES (NEW.id, LOWER(NEW.email), v_full_name, v_company, v_profile_role, v_is_owner, 'active')
+  v_email := COALESCE(NULLIF(LOWER(TRIM(NEW.email)), ''), NEW.id::text || '@users.local');
+  v_full_name := COALESCE(
+    NULLIF(TRIM(v_meta->>'full_name'), ''),
+    NULLIF(TRIM(v_meta->>'name'), ''),
+    NULLIF(split_part(v_email, '@', 1), ''),
+    'Member'
+  );
+  v_company := COALESCE(NULLIF(TRIM(v_meta->>'company'), ''), v_full_name);
+  v_domain := LOWER(COALESCE(
+    NULLIF(TRIM(v_meta->>'domain'), ''),
+    NULLIF(TRIM(v_meta->>'website_domain'), ''),
+    NULLIF(split_part(v_email, '@', 2), ''),
+    'pending-setup.com'
+  ));
+  v_acq_source := COALESCE(NULLIF(TRIM(v_meta->>'acquisition_source'), ''), 'Direct Visitor');
+  v_acq_campaign := NULLIF(TRIM(v_meta->>'acquisition_campaign'), '');
+
+  INSERT INTO public.profiles (
+    id, email, full_name, company, role, is_owner, status,
+    acquisition_source, acquisition_campaign
+  ) VALUES (
+    NEW.id, v_email, v_full_name, v_company, 'CUSTOMER', FALSE, 'active',
+    v_acq_source, v_acq_campaign
+  )
   ON CONFLICT (id) DO NOTHING;
 
   INSERT INTO public.customers (
     profile_id, billing_email, account_status, subscription_plan, subscription_status,
     monthly_price_cents, prompts_per_week_limit, audit_pages_limit, llms_count
   ) VALUES (
-    NEW.id, LOWER(NEW.email), 'active', 'starter', 'active', 0, 5, 15, 2
+    NEW.id, v_email, 'active', 'starter', 'active', 0, 5, 15, 2
   )
   ON CONFLICT (profile_id) DO NOTHING;
 
-  INSERT INTO public.workspaces (
-    owner_id, company, domain, plan, status,
-    prompts_per_week_limit, audit_pages_limit, llms_count
-  ) VALUES (
-    NEW.id, v_company, v_domain, 'starter', 'active', 5, 15, 2
-  );
+  SELECT w.id INTO v_workspace_id
+    FROM public.workspaces w
+   WHERE w.owner_id = NEW.id
+   ORDER BY w.created_at ASC
+   LIMIT 1;
 
-  INSERT INTO public.subscription_events (
-    profile_id, event_type, new_plan, mrr_cents, mrr_delta_cents, acquisition_channel
-  ) VALUES (
-    NEW.id, 'registered', 'starter', 0, 0,
-    COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'acquisition_source'), ''), 'Direct Visitor')
-  );
+  IF v_workspace_id IS NULL THEN
+    INSERT INTO public.workspaces (
+      owner_id, company, domain, plan, status,
+      prompts_per_week_limit, audit_pages_limit, llms_count
+    ) VALUES (
+      NEW.id, v_company, v_domain, 'starter', 'active', 5, 15, 2
+    )
+    RETURNING id INTO v_workspace_id;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.subscription_events se
+     WHERE se.profile_id = NEW.id AND se.event_type = 'registered'
+  ) THEN
+    INSERT INTO public.subscription_events (
+      profile_id, workspace_id, event_type, new_plan, mrr_cents, mrr_delta_cents,
+      acquisition_channel, campaign_name
+    ) VALUES (
+      NEW.id, v_workspace_id, 'registered', 'starter', 0, 0,
+      v_acq_source, v_acq_campaign
+    );
+  END IF;
 
   RETURN NEW;
 END;

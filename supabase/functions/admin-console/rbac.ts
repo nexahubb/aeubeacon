@@ -11,6 +11,7 @@ export type AdminAction =
   | 'update-security-settings'
   | 'clear-analytics'
   | 'impersonate-preview'
+  | 'user-telemetry'
   | 'revoke-session'
   | 'bi-report'
   | 'create-campaign'
@@ -161,7 +162,7 @@ export function authorizeAdminAction(params: {
     }
   }
 
-  if (params.action === 'impersonate-preview') {
+  if (params.action === 'impersonate-preview' || params.action === 'user-telemetry') {
     if (!params.target) {
       return { allowed: false, status: 404, error: 'Target workspace not found.' };
     }
@@ -176,7 +177,7 @@ export function authorizeAdminAction(params: {
       return {
         allowed: false,
         status: 403,
-        error: 'Administrators cannot impersonate another administrator.',
+        error: 'Administrators cannot inspect another administrator.',
       };
     }
   }

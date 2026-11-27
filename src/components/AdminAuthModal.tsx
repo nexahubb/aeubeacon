@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   X,
   Lock,
@@ -48,6 +48,9 @@ export function AdminAuthModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
+
   // Probe if current Supabase session already qualifies or needs MFA elevation/enrollment
   useEffect(() => {
     if (!isOpen) return;
@@ -73,7 +76,7 @@ export function AdminAuthModal({
         const check = await verifyAdminConsoleSession();
         if (cancelled) return;
         if (check.user) {
-          onAuthenticated(check.user);
+          onAuthenticatedRef.current(check.user);
           return;
         }
         if (check.code === 'MFA_ENROLLMENT_REQUIRED') {
@@ -102,7 +105,7 @@ export function AdminAuthModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, supabaseReady, onAuthenticated]);
+  }, [isOpen, supabaseReady]);
 
   if (!isOpen) return null;
 

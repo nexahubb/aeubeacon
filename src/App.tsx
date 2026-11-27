@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ShieldCheck, LayoutDashboard, Globe, LogOut } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
@@ -12,13 +12,20 @@ import { CursorFollower } from './components/CursorFollower';
 import { AdminAuthModal } from './components/AdminAuthModal';
 import { AdminDashboard } from './components/AdminDashboard';
 import { UserDashboard } from './components/UserDashboard';
-import { initWebVitalsMonitoring } from './lib/analytics';
+import { OwnerSetupPage } from './components/OwnerSetupPage';
+import { ToastViewport, type ToastItem } from './components/Toast';
+import {
+  getAnalyticsSessionId,
+  initWebVitalsMonitoring,
+  trackEvent,
+} from './lib/analytics';
 import { getSupabaseClient, isSupabaseConfigured } from './lib/supabaseClient';
 import {
   callAdminConsole,
   fetchCurrentProfile,
   fetchPublicSiteConfig,
   fetchUserWorkspaces,
+  linkSessionTelemetryToUser,
   revokeAndSignOutAdmin,
   signOutSupabase,
   verifyAdminConsoleSession,
@@ -59,7 +66,7 @@ function SectionFallback() {
   return <div className="py-20 bg-[#060B19]" aria-hidden="true" />;
 }
 
-type ViewMode = 'public' | 'admin' | 'user';
+type ViewMode = 'public' | 'admin' | 'user' | 'owner-setup';
 
 export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -81,6 +88,33 @@ export default function App() {
   const [activeUser, setActiveUser] = useState<ManagedUser | null>(null);
   const [supabaseUser, setSupabaseUser] = useState<ManagedUser | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig | null>(null);
+  const [ownerMfaMode, setOwnerMfaMode] = useState<'enroll' | 'verify' | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const lastWelcomeAtRef = useRef<number>(0);
+  const lastSignInTelemetryAtRef = useRef<number>(0);
+  const hasAutoRoutedOwnerRef = useRef(false);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const showToast = useCallback(
+    (toast: Omit<ToastItem, 'id'>) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setToasts((prev) => [...prev.slice(-2), { id, ...toast }]);
+    },
+    []
+  );
+
+  const showWelcomeToast = useCallback(
+    (toast: Omit<ToastItem, 'id'>) => {
+      const now = Date.now();
+      if (now - lastWelcomeAtRef.current < 4000) return;
+      lastWelcomeAtRef.current = now;
+      showToast(toast);
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     const cleanup = initWebVitalsMonitoring();
@@ -100,31 +134,76 @@ export default function App() {
         // Non-blocking config load
       });
 
-    const hydrate = async () => {
-      const [profile, workspaces] = await Promise.all([
+    const hydrate = async (): Promise<ManagedUser | null> => {
+      const [{ data: userData }, profile, workspaces] = await Promise.all([
+        client.auth.getUser(),
         fetchCurrentProfile(),
         fetchUserWorkspaces(),
       ]);
       const ws = workspaces[0];
-      if (profile && ws) {
-        setSupabaseUser({
-          id: ws.id,
+      let hydratedUser: ManagedUser | null = null;
+      if (profile) {
+        hydratedUser = {
+          id: ws?.id || profile.id,
+          profileId: profile.id,
           name: profile.full_name || profile.email,
           email: profile.email,
-          company: ws.company,
-          domain: ws.domain,
+          workEmail: profile.work_email || undefined,
+          company: ws?.company || profile.company || profile.full_name || 'AEOBeacon',
+          domain: ws?.domain || 'pending-setup.com',
           role: profile.role,
           isOwner: profile.is_owner,
-          plan: ws.plan,
-          status: ws.status,
-          promptsPerWeekLimit: ws.prompts_per_week_limit,
-          auditPagesLimit: ws.audit_pages_limit,
-          llmsCount: ws.llms_count,
-          createdAt: ws.created_at,
-        });
+          plan: ws?.plan || 'starter',
+          status: ws?.status || profile.status,
+          promptsPerWeekLimit: ws?.prompts_per_week_limit ?? 5,
+          auditPagesLimit: ws?.audit_pages_limit ?? 15,
+          llmsCount: ws?.llms_count ?? 2,
+          createdAt: ws?.created_at || profile.created_at,
+        };
+        setSupabaseUser(hydratedUser);
+      } else if (userData.user) {
+        const authEmail = userData.user.email || '';
+        const authName =
+          (typeof userData.user.user_metadata?.full_name === 'string' &&
+            userData.user.user_metadata.full_name.trim()) ||
+          authEmail ||
+          'Account Owner';
+        hydratedUser = {
+          id: userData.user.id,
+          name: authName,
+          email: authEmail,
+          company: authName,
+          domain: 'pending-setup.com',
+          role: 'CUSTOMER',
+          isOwner: false,
+          plan: 'starter',
+          status: 'active',
+          promptsPerWeekLimit: 5,
+          auditPagesLimit: 15,
+          llmsCount: 2,
+          createdAt: userData.user.created_at || new Date().toISOString(),
+        };
+        setSupabaseUser(hydratedUser);
       }
 
-      if (profile && (profile.role === 'OWNER' || profile.role === 'ADMIN')) {
+      if (profile && profile.role === 'OWNER') {
+        const check = await verifyAdminConsoleSession();
+        if (check.user) {
+          setAdminUser(check.user);
+          setOwnerMfaMode(null);
+          if (!hasAutoRoutedOwnerRef.current) {
+            hasAutoRoutedOwnerRef.current = true;
+            setViewMode('admin');
+          }
+        } else if (check.code === 'MFA_ENROLLMENT_REQUIRED' || check.code === 'MFA_REQUIRED') {
+          setAdminUser(null);
+          setOwnerMfaMode(check.code === 'MFA_ENROLLMENT_REQUIRED' ? 'enroll' : 'verify');
+          setViewMode('owner-setup');
+        } else {
+          setAdminUser(null);
+        }
+      } else if (profile && profile.role === 'ADMIN') {
+        setOwnerMfaMode(null);
         const check = await verifyAdminConsoleSession();
         if (check.user) {
           setAdminUser(check.user);
@@ -133,19 +212,60 @@ export default function App() {
         }
       } else {
         setAdminUser(null);
+        setOwnerMfaMode(null);
       }
+      return hydratedUser;
     };
 
     void hydrate();
     const {
       data: { subscription },
-    } = client.auth.onAuthStateChange((_event, session) => {
+    } = client.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
-        void hydrate();
+        if (event === 'SIGNED_IN') {
+          hasAutoRoutedOwnerRef.current = false;
+          if (Date.now() - lastSignInTelemetryAtRef.current > 4000) {
+            lastSignInTelemetryAtRef.current = Date.now();
+            void linkSessionTelemetryToUser(getAnalyticsSessionId());
+            const provider =
+              typeof session.user.app_metadata?.provider === 'string'
+                ? session.user.app_metadata.provider
+                : 'email';
+            trackEvent('user_signed_in', { section: 'auth', label: provider });
+          }
+        }
+        void hydrate().then((hydratedUser) => {
+          if (event === 'SIGNED_IN' && Date.now() - lastWelcomeAtRef.current > 4000) {
+            const displayName =
+              hydratedUser?.name ||
+              (typeof session.user.user_metadata?.full_name === 'string' &&
+                session.user.user_metadata.full_name.trim()) ||
+              session.user.email ||
+              'there';
+            const createdMs = session.user.created_at
+              ? new Date(session.user.created_at).getTime()
+              : 0;
+            const isNewUser = createdMs > 0 && Date.now() - createdMs < 90_000;
+            showWelcomeToast({
+              title: isNewUser
+                ? `Welcome to AEOBeacon, ${displayName}!`
+                : `Welcome back, ${displayName}!`,
+              message:
+                hydratedUser?.role === 'OWNER'
+                  ? 'Platform Owner account authenticated.'
+                  : isNewUser
+                  ? 'Your Starter ($0 Forever) workspace is ready.'
+                  : 'You are signed in to your AEOBeacon workspace.',
+              variant: 'success',
+            });
+          }
+        });
       } else {
         setSupabaseUser(null);
         setAdminUser(null);
         setActiveUser(null);
+        setOwnerMfaMode(null);
+        hasAutoRoutedOwnerRef.current = false;
         setViewMode('public');
       }
     });
@@ -153,7 +273,7 @@ export default function App() {
     return () => {
       subscription.unsubscribe();
     };
-  }, []);
+  }, [showWelcomeToast]);
 
   // Desktop auto-hiding scrollbar: reveal on scroll, mouse movement, or right-edge hover
   useEffect(() => {
@@ -234,11 +354,19 @@ export default function App() {
     scrollToSection('interactive-demo');
   };
 
-  const handleAdminAuthenticated = (user: AdminSessionUser) => {
-    setAdminUser(user);
-    setAdminAuthOpen(false);
-    setViewMode('admin');
-  };
+  const handleAdminAuthenticated = useCallback(
+    (user: AdminSessionUser) => {
+      setAdminUser(user);
+      setAdminAuthOpen(false);
+      setViewMode('admin');
+      showWelcomeToast({
+        title: `Welcome back, ${user.name}!`,
+        message: `${user.isOwner ? 'Owner' : 'Admin'} console session unlocked.`,
+        variant: 'success',
+      });
+    },
+    [showWelcomeToast]
+  );
 
   const handleSwitchToUserView = async () => {
     if (!adminUser) return;
@@ -261,13 +389,44 @@ export default function App() {
     }
   };
 
-  const handleLockSession = () => {
+  const handleLockSession = useCallback(() => {
     setAdminUser(null);
     setActiveUser(null);
     setSupabaseUser(null);
+    setOwnerMfaMode(null);
+    hasAutoRoutedOwnerRef.current = false;
     setViewMode('public');
     void revokeAndSignOutAdmin();
-  };
+  }, []);
+
+  const handleAdminSessionUpdated = useCallback((nextUser: AdminSessionUser) => {
+    setAdminUser((prev) => {
+      if (
+        prev &&
+        prev.email === nextUser.email &&
+        prev.name === nextUser.name &&
+        prev.role === nextUser.role &&
+        prev.isOwner === nextUser.isOwner &&
+        prev.mfaVerified === nextUser.mfaVerified
+      ) {
+        return prev;
+      }
+      return nextUser;
+    });
+  }, []);
+
+  const handleConfigUpdated = useCallback((next: SiteConfig) => {
+    setSiteConfig(next);
+  }, []);
+
+  const handleEnterUserDashboardFromAdmin = useCallback((user: ManagedUser) => {
+    setActiveUser(user);
+    setViewMode('user');
+  }, []);
+
+  const handleViewPublicSite = useCallback(() => {
+    setViewMode('public');
+  }, []);
 
   const ownerSwitcherBar = adminUser ? (
     <div className="sticky top-0 z-50 bg-[#040813] border-b border-blue-500/40 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -338,17 +497,15 @@ export default function App() {
   if (adminUser && viewMode === 'admin') {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
         {ownerSwitcherBar}
         <AdminDashboard
           sessionUser={adminUser}
-          onEnterUserDashboard={(user) => {
-            setActiveUser(user);
-            setViewMode('user');
-          }}
-          onViewPublicSite={() => setViewMode('public')}
+          onEnterUserDashboard={handleEnterUserDashboardFromAdmin}
+          onViewPublicSite={handleViewPublicSite}
           onLockSession={handleLockSession}
-          onConfigUpdated={(next) => setSiteConfig(next)}
-          onSessionUpdated={(nextUser) => setAdminUser(nextUser)}
+          onConfigUpdated={handleConfigUpdated}
+          onSessionUpdated={handleAdminSessionUpdated}
         />
       </div>
     );
@@ -357,32 +514,71 @@ export default function App() {
   const handleUserSignOut = async () => {
     await signOutSupabase();
     setSupabaseUser(null);
+    setAdminUser(null);
+    setOwnerMfaMode(null);
+    hasAutoRoutedOwnerRef.current = false;
     setViewMode('public');
   };
+
+  if (
+    viewMode === 'owner-setup' &&
+    supabaseUser &&
+    supabaseUser.role === 'OWNER'
+  ) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        <OwnerSetupPage
+          userEmail={supabaseUser.email}
+          currentRole={supabaseUser.role}
+          initialMfaMode={ownerMfaMode}
+          onOwnerUnlocked={(unlockedAdmin) => {
+            setAdminUser(unlockedAdmin);
+            setOwnerMfaMode(null);
+            hasAutoRoutedOwnerRef.current = true;
+            setSupabaseUser((prev) =>
+              prev ? { ...prev, role: 'OWNER', isOwner: true } : prev
+            );
+            setViewMode('admin');
+            showWelcomeToast({
+              title: `Welcome, ${unlockedAdmin.name}!`,
+              message: 'Exclusive Owner Admin Dashboard unlocked.',
+              variant: 'success',
+            });
+          }}
+          onSignOut={handleUserSignOut}
+        />
+      </div>
+    );
+  }
 
   if (adminUser && viewMode === 'user' && activeUser) {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
         {ownerSwitcherBar}
         <UserDashboard
           user={activeUser}
           isAdminImpersonation
           onBackToAdmin={() => setViewMode('admin')}
           onViewPublicSite={() => setViewMode('public')}
+          onUpdateWorkspace={(nextUser) => setActiveUser(nextUser)}
         />
       </div>
     );
   }
 
-  if (!adminUser && supabaseUser && viewMode === 'user') {
+  if (!adminUser && supabaseUser && viewMode === 'user' && supabaseUser.role !== 'OWNER') {
     return (
       <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
         <UserDashboard
           user={supabaseUser}
           isAdminImpersonation={false}
           onBackToAdmin={() => setAdminAuthOpen(true)}
           onViewPublicSite={() => setViewMode('public')}
           onSignOutUser={handleUserSignOut}
+          onUpdateWorkspace={(nextUser) => setSupabaseUser(nextUser)}
         />
       </div>
     );
@@ -390,22 +586,34 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
       <CursorFollower />
       {ownerSwitcherBar}
 
       {!adminUser && supabaseUser && (
         <div className="bg-[#0B1224] border-b border-teal-500/40 px-4 py-2 flex items-center justify-between gap-3 text-xs">
           <span className="text-slate-300 truncate">
-            Signed in as <strong className="text-white">{supabaseUser.email}</strong> ({supabaseUser.domain})
+            Signed in as <strong className="text-white">{supabaseUser.email}</strong> (
+            {supabaseUser.role === 'OWNER' ? 'Platform Owner' : supabaseUser.domain})
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setViewMode('user')}
-              className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
-            >
-              Open My Workspace
-            </button>
+            {supabaseUser.role === 'OWNER' ? (
+              <button
+                type="button"
+                onClick={() => setViewMode('owner-setup')}
+                className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
+              >
+                Unlock Owner Admin Dashboard
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setViewMode('user')}
+                className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
+              >
+                Open My Workspace
+              </button>
+            )}
             <button
               type="button"
               onClick={handleUserSignOut}
@@ -497,8 +705,9 @@ export default function App() {
         onClose={() => setOnboardingOpen(false)}
         onSupabaseAuthenticated={(user) => {
           setSupabaseUser(user);
-          setViewMode('user');
+          setViewMode((prev) => (prev === 'public' && user.role !== 'OWNER' ? 'user' : prev));
         }}
+        onNotify={showWelcomeToast}
       />
 
       <InfoModal modalKey={infoModalKey} onClose={() => setInfoModalKey(null)} />

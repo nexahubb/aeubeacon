@@ -2,10 +2,68 @@ export type AccountRole = 'OWNER' | 'ADMIN' | 'CUSTOMER';
 
 export type PlanTier = 'starter' | 'growth' | 'agency' | 'enterprise';
 
+export interface UserTelemetryRollup {
+  totalActions: number;
+  pageViews: number;
+  ctaClicks: number;
+  conversionsCount: number;
+  conversionRatePct: number;
+  lastEventAt: string | null;
+}
+
+export interface UserTelemetryPreview {
+  user: {
+    profileId: string;
+    workspaceId: string;
+    name: string;
+    email: string;
+    company: string;
+    domain: string;
+    role: AccountRole;
+    isOwner: boolean;
+    plan: PlanTier;
+    status: 'active' | 'suspended';
+    createdAt: string;
+    lastActiveAt: string | null;
+  };
+  summary: {
+    totalActions: number;
+    pageViews: number;
+    ctaClicks: number;
+    videoPlays: number;
+    videoCompletions: number;
+    sandboxClicks: number;
+    pricingClicks: number;
+    auditsStarted: number;
+    auditsCompleted: number;
+    liveScansRun: number;
+    exportsCount: number;
+    signupsStarted: number;
+    signupsCompleted: number;
+    conversionsCount: number;
+    conversionRatePct: number;
+    avgLoadSpeedMs: number | null;
+  };
+  topSections: Array<{ section: string; count: number }>;
+  topTargets: Array<{ label: string; section: string; event: string; count: number }>;
+  topSources: Array<{ source: string; count: number }>;
+  recentActivity: AnalyticsEventRecord[];
+  leads: Array<{
+    id: string;
+    type: 'register' | 'audit';
+    domain: string;
+    plan: string;
+    sourceSection: string;
+    createdAt: string;
+  }>;
+}
+
 export interface ManagedUser {
   id: string;
+  profileId?: string;
   name: string;
   email: string;
+  workEmail?: string;
   company: string;
   domain: string;
   role: AccountRole;
@@ -16,6 +74,8 @@ export interface ManagedUser {
   auditPagesLimit: number;
   llmsCount: number;
   createdAt: string;
+  lastActiveAt?: string;
+  telemetry?: UserTelemetryRollup;
 }
 
 export interface AdminAssignmentSummary {

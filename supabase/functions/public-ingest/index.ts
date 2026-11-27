@@ -80,6 +80,8 @@ Deno.serve(async (req) => {
 
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
+    const supabaseAnonKey =
+      Deno.env.get('SUPABASE_ANON_KEY') ?? Deno.env.get('SUPABASE_PUBLISHABLE_KEY') ?? '';
     const supabaseSecretKey =
       Deno.env.get('SUPABASE_SECRET_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
     if (!supabaseUrl || !supabaseSecretKey) {
@@ -189,8 +191,23 @@ Deno.serve(async (req) => {
       label === 'LCP' && typeof metadata.value_ms === 'number' && Number.isFinite(metadata.value_ms)
         ? Math.max(0, Math.min(60000, Math.round(metadata.value_ms)))
         : null;
+    const sessionId = sanitizeText(body.sessionId, 64).replace(/[^a-zA-Z0-9_-]/g, '') || null;
+
+    let verifiedUserId: string | null = null;
+    const authHeader = req.headers.get('Authorization') ?? '';
+    if (authHeader.startsWith('Bearer ') && supabaseAnonKey) {
+      const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+        global: { headers: { Authorization: authHeader } },
+      });
+      const { data: userRes } = await userClient.auth.getUser().catch(() => ({ data: { user: null } }));
+      if (userRes?.user?.id) {
+        verifiedUserId = userRes.user.id;
+      }
+    }
 
     await adminClient.from('analytics_events').insert({
+      user_id: verifiedUserId,
+      session_id: sessionId,
       event_name: eventName,
       section,
       label,
@@ -201,6 +218,13 @@ Deno.serve(async (req) => {
       referrer_domain: sanitizeText(attribution.referrer_domain, 120) || null,
       landing_path: sanitizeText(attribution.landing_path, 120) || '/',
     });
+
+    if (verifiedUserId) {
+      await adminClient
+        .from('profiles')
+        .update({ last_active_at: new Date().toISOString() })
+        .eq('id', verifiedUserId);
+    }
 
     return new Response(JSON.stringify({ ok: true }), {
       status: 201,

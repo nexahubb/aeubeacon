@@ -1,9 +1,17 @@
 import { getSupabaseClient } from './supabaseClient';
-import type { AccountRole, AdminSessionUser, PlanTier, SiteConfig } from '../types/admin';
+import type {
+  AccountRole,
+  AdminSessionUser,
+  PlanTier,
+  SiteConfig,
+  UserTelemetryPreview,
+  UserTelemetryRollup,
+} from '../types/admin';
 
 export interface UserProfile {
   id: string;
   email: string;
+  work_email?: string | null;
   full_name: string | null;
   company: string | null;
   role: AccountRole;
@@ -29,21 +37,25 @@ export async function signUpWithSupabase(params: {
   email: string;
   password: string;
   fullName: string;
-  company: string;
-  domain: string;
+  company?: string;
+  domain?: string;
 }) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
+
+  const metadata: Record<string, string> = {
+    full_name: params.fullName,
+    company: (params.company || params.fullName).trim(),
+  };
+  if (params.domain && params.domain.trim()) {
+    metadata.domain = params.domain.trim();
+  }
 
   const { data, error } = await client.auth.signUp({
     email: params.email,
     password: params.password,
     options: {
-      data: {
-        full_name: params.fullName,
-        company: params.company,
-        domain: params.domain,
-      },
+      data: metadata,
     },
   });
 
@@ -104,8 +116,17 @@ export async function fetchCurrentProfile(): Promise<UserProfile | null> {
     .eq('id', userData.user.id)
     .single();
 
-  if (error) return null;
-  return data as UserProfile;
+  if (error || !data) return null;
+  const metaWorkEmail =
+    typeof userData.user.user_metadata?.work_email === 'string' &&
+    userData.user.user_metadata.work_email.trim()
+      ? userData.user.user_metadata.work_email.trim()
+      : null;
+
+  return {
+    ...(data as UserProfile),
+    work_email: metaWorkEmail,
+  };
 }
 
 export async function fetchUserWorkspaces(): Promise<WorkspaceRow[]> {
@@ -144,6 +165,56 @@ export async function createWorkspace(input: { company: string; domain: string }
 
   if (error) throw error;
   return data as WorkspaceRow;
+}
+
+export async function updateWorkspaceSettings(
+  workspaceId: string,
+  updates: {
+    domain?: string;
+    company?: string;
+    workEmail?: string;
+  }
+): Promise<{ workspace?: WorkspaceRow; workEmail?: string }> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+
+  let updatedWorkspace: WorkspaceRow | undefined;
+  const workspacePatch: Record<string, string> = {};
+  if (typeof updates.domain === 'string' && updates.domain.trim()) {
+    workspacePatch.domain = updates.domain.trim().toLowerCase();
+  }
+  if (typeof updates.company === 'string' && updates.company.trim()) {
+    workspacePatch.company = updates.company.trim();
+  }
+
+  if (Object.keys(workspacePatch).length > 0) {
+    const { data, error } = await client
+      .from('workspaces')
+      .update(workspacePatch)
+      .eq('id', workspaceId)
+      .select()
+      .single();
+
+    if (error) throw error;
+    updatedWorkspace = data as WorkspaceRow;
+  }
+
+  let normalizedWorkEmail: string | undefined;
+  if (updates.workEmail !== undefined) {
+    const cleaned = updates.workEmail.trim().toLowerCase();
+    const { error: authErr } = await client.auth.updateUser({
+      data: {
+        work_email: cleaned || null,
+      },
+    });
+    if (authErr) throw authErr;
+    normalizedWorkEmail = cleaned || undefined;
+  }
+
+  return {
+    workspace: updatedWorkspace,
+    workEmail: normalizedWorkEmail,
+  };
 }
 
 export async function updateOptimizationTaskStage(
@@ -195,9 +266,81 @@ export async function triggerLiveAeoAuditEdgeFunction(workspaceId: string, domai
   return data;
 }
 
+export async function linkSessionTelemetryToUser(sessionId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client || !sessionId) return;
+  try {
+    await client.rpc('link_session_events_to_user', { p_session_id: sessionId });
+  } catch {
+    // Ignore when migration 0005 has not been applied yet
+  }
+}
+
+export async function fetchAllUsersTelemetrySummary(): Promise<
+  Record<string, UserTelemetryRollup>
+> {
+  const client = getSupabaseClient();
+  if (!client) return {};
+  try {
+    const { data, error } = await client.rpc('get_all_users_telemetry_summary');
+    if (error || !Array.isArray(data)) return {};
+    const out: Record<string, UserTelemetryRollup> = {};
+    for (const item of data) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).profileId === 'string') {
+        const rec = item as Record<string, unknown>;
+        out[String(rec.profileId)] = {
+          totalActions: Number(rec.totalActions ?? 0),
+          pageViews: Number(rec.pageViews ?? 0),
+          ctaClicks: Number(rec.ctaClicks ?? 0),
+          conversionsCount: Number(rec.conversionsCount ?? 0),
+          conversionRatePct: Number(rec.conversionRatePct ?? 0),
+          lastEventAt: typeof rec.lastEventAt === 'string' ? rec.lastEventAt : null,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function fetchUserTelemetryPreview(
+  profileOrWorkspaceId: string
+): Promise<UserTelemetryPreview> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase client is not configured yet.');
+  }
+  const { data, error } = await client.rpc('get_user_telemetry_preview', {
+    p_target_id: profileOrWorkspaceId,
+  });
+  if (!error && data && typeof data === 'object') {
+    return data as UserTelemetryPreview;
+  }
+
+  const edgeRes = await callAdminConsole<UserTelemetryPreview>('user-telemetry', {
+    profileId: profileOrWorkspaceId,
+  });
+  if (edgeRes.data) {
+    return edgeRes.data;
+  }
+  throw new Error(
+    edgeRes.error ||
+      error?.message ||
+      'Unable to load user telemetry. Run database migration 0005 in Supabase SQL Editor.'
+  );
+}
+
 export async function enrollOwnerTotpMfa() {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
+
+  const { data: existing } = await client.auth.mfa.listFactors();
+  const staleUnverified = (existing?.totp ?? []).filter((f) => f.status !== 'verified');
+  for (const factor of staleUnverified) {
+    await client.auth.mfa.unenroll({ factorId: factor.id }).catch(() => {});
+  }
+
   const { data, error } = await client.auth.mfa.enroll({
     factorType: 'totp',
     friendlyName: 'AEOBeacon Owner Authenticator',

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -13,6 +13,9 @@ import {
   ExternalLink,
   RefreshCw,
   LogOut,
+  Globe,
+  Mail,
+  Settings2,
 } from 'lucide-react';
 import {
   AUDIT_FINDINGS,
@@ -24,9 +27,11 @@ import {
   type AIPlatformId,
 } from '../data/demoData';
 import type { ManagedUser } from '../types/admin';
+import { trackEvent } from '../lib/analytics';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import {
   triggerLiveAeoAuditEdgeFunction,
+  updateWorkspaceSettings,
   uploadWorkspaceReportCsv,
 } from '../lib/supabaseApi';
 import { TrustIndicators } from './TrustIndicators';
@@ -38,6 +43,7 @@ interface UserDashboardProps {
   onBackToAdmin: () => void;
   onViewPublicSite: () => void;
   onSignOutUser?: () => void;
+  onUpdateWorkspace?: (nextUser: ManagedUser) => void;
 }
 
 type WorkspaceTab = 'overview' | 'competitors' | 'citations' | 'audit' | 'tasks';
@@ -53,18 +59,53 @@ const ALL_PLATFORM_IDS: Array<Exclude<AIPlatformId, 'all'>> = [
   'deepseek',
 ];
 
+const PERSONAL_EMAIL_HOSTS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'icloud.com',
+  'me.com',
+  'proton.me',
+  'protonmail.com',
+  'aol.com',
+  'pending-setup.com',
+]);
+
+function normalizeDomainHost(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    return new URL(withProto).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 export function UserDashboard({
   user,
   isAdminImpersonation = true,
   onBackToAdmin,
   onViewPublicSite,
   onSignOutUser,
+  onUpdateWorkspace,
 }: UserDashboardProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
   const [selectedPlatform, setSelectedPlatform] = useState<AIPlatformId>('all');
   const [completedTaskIds, setCompletedTaskIds] = useState<string[]>(['opt-1']);
   const [exportNotice, setExportNotice] = useState('');
   const [liveAuditRunning, setLiveAuditRunning] = useState(false);
+
+  const needsDomainPrompt =
+    !user.domain || PERSONAL_EMAIL_HOSTS.has(user.domain.trim().toLowerCase());
+  const [settingsOpen, setSettingsOpen] = useState(needsDomainPrompt);
+  const [domainDraft, setDomainDraft] = useState(needsDomainPrompt ? '' : user.domain);
+  const [workEmailDraft, setWorkEmailDraft] = useState(user.workEmail ?? '');
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
   const [liveFindings, setLiveFindings] = useState<
     Array<{
       category: string;
@@ -74,6 +115,18 @@ export function UserDashboard({
       remediation: string;
     }>
   >([]);
+
+  useEffect(() => {
+    const isFallbackHost =
+      !user.domain || PERSONAL_EMAIL_HOSTS.has(user.domain.trim().toLowerCase());
+    setDomainDraft(isFallbackHost ? '' : user.domain);
+    setWorkEmailDraft(user.workEmail ?? '');
+    if (isFallbackHost) {
+      setSettingsOpen(true);
+    }
+  }, [user.id, user.domain, user.workEmail]);
+
+  const effectiveWorkEmail = user.workEmail?.trim() || user.email;
 
   const isSuspended = user.status === 'suspended';
   const isStarter = user.plan === 'starter';
@@ -124,6 +177,9 @@ export function UserDashboard({
       }
     }
 
+    if (!isAdminImpersonation) {
+      trackEvent('report_export', { section: 'workspace_header', label: user.domain });
+    }
     setExportNotice(
       storageSynced
         ? `Exported ${filename} and archived copy to your private Supabase Storage bucket.`
@@ -144,6 +200,7 @@ export function UserDashboard({
       window.setTimeout(() => setExportNotice(''), 4000);
       return;
     }
+    trackEvent('live_audit_run', { section: 'website_audit', label: user.domain });
     setLiveAuditRunning(true);
     try {
       const res = (await triggerLiveAeoAuditEdgeFunction(user.id, user.domain)) as {
@@ -166,7 +223,61 @@ export function UserDashboard({
     }
   };
 
+  const handleSaveWorkspaceSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSettingsError('');
+    if (isSuspended) {
+      setSettingsError('Workspace is currently suspended. Contact the platform administrator.');
+      return;
+    }
+
+    const normalizedHost = normalizeDomainHost(domainDraft);
+    if (!normalizedHost || !normalizedHost.includes('.') || normalizedHost.length < 4) {
+      setSettingsError('Please enter a valid website domain (for example, yourcompany.com).');
+      return;
+    }
+
+    const cleanedWorkEmail = workEmailDraft.trim().toLowerCase();
+    if (cleanedWorkEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedWorkEmail)) {
+      setSettingsError('Please enter a valid work email address, or leave blank to use your login email.');
+      return;
+    }
+
+    setSettingsSaving(true);
+    try {
+      if (isSupabaseConfigured() && !isAdminImpersonation) {
+        await updateWorkspaceSettings(user.id, {
+          domain: normalizedHost,
+          workEmail: cleanedWorkEmail,
+        });
+        trackEvent('workspace_setup_saved', {
+          section: 'workspace_setup',
+          label: normalizedHost,
+        });
+      }
+      onUpdateWorkspace?.({
+        ...user,
+        domain: normalizedHost,
+        workEmail: cleanedWorkEmail || undefined,
+      });
+      setSettingsOpen(false);
+      setExportNotice(
+        `Saved workspace domain (${normalizedHost}) · Work email: ${cleanedWorkEmail || user.email}`
+      );
+      window.setTimeout(() => setExportNotice(''), 4500);
+    } catch (err) {
+      setSettingsError(
+        err instanceof Error ? err.message : 'Unable to save workspace settings right now.'
+      );
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
   const toggleTaskComplete = (taskId: string) => {
+    if (!isAdminImpersonation) {
+      trackEvent('optimization_task_toggled', { section: 'tasks', label: taskId });
+    }
     setCompletedTaskIds((prev) =>
       prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]
     );
@@ -205,8 +316,12 @@ export function UserDashboard({
                   {user.plan}
                 </span>
               </div>
-              <div className="text-xs font-mono text-teal-400 truncate">{user.domain}</div>
-              <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
+              <div className="text-xs font-mono text-teal-400 truncate">
+                {needsDomainPrompt ? 'Website domain not set yet' : user.domain}
+              </div>
+              <div className="text-[11px] text-slate-400 truncate" title={`Work email: ${effectiveWorkEmail}`}>
+                {effectiveWorkEmail}
+              </div>
             </div>
 
             {isAdminImpersonation ? (
@@ -241,7 +356,12 @@ export function UserDashboard({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (!isAdminImpersonation) {
+                      trackEvent('dashboard_tab_click', { section: 'workspace_nav', label: item.id });
+                    }
+                  }}
                   className={`lg:w-full flex items-center justify-between gap-2 px-3 py-2 lg:py-2.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
                       ? 'bg-blue-600 text-white'
@@ -317,14 +437,25 @@ export function UserDashboard({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-800">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-400">
-              Viewing User Workspace as {user.name} ({user.status})
+              Viewing User Workspace as {user.name} ({user.status}) · Contact: {effectiveWorkEmail}
             </div>
             <h1 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight mt-0.5 truncate">
-              {user.domain} — Answer Engine Visibility
+              {needsDomainPrompt ? 'Complete Your Workspace Setup' : `${user.domain} — Answer Engine Visibility`}
             </h1>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsError('');
+                setSettingsOpen((prev) => !prev);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-700 bg-[#0B1224] text-slate-200 hover:bg-[#111A36] cursor-pointer whitespace-nowrap"
+            >
+              <Settings2 className="w-3.5 h-3.5 text-teal-400" />
+              <span>{settingsOpen ? 'Hide Site Setup' : 'Domain & Work Email'}</span>
+            </button>
             <button
               type="button"
               onClick={handleExportSummary}
@@ -346,6 +477,85 @@ export function UserDashboard({
             )}
           </div>
         </div>
+
+        {settingsOpen && (
+          <form
+            onSubmit={handleSaveWorkspaceSettings}
+            className="rounded-xl bg-[#0B1224] border border-blue-500/40 p-4 sm:p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-bold text-white">
+                  {needsDomainPrompt ? 'Add Your Website Domain & Contact Email' : 'Workspace Domain & Work Email'}
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Enter the website domain you want AEOBeacon to monitor. Work email is optional—if left blank, we default to your login email ({user.email}).
+                </p>
+              </div>
+              {!needsDomainPrompt && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Close
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1">
+                <label htmlFor="ws-domain-input" className="text-xs font-medium text-slate-300">
+                  Website domain
+                </label>
+                <div className="relative">
+                  <Globe className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                  <input
+                    id="ws-domain-input"
+                    type="text"
+                    required
+                    value={domainDraft}
+                    onChange={(e) => setDomainDraft(e.target.value)}
+                    placeholder="yourcompany.com"
+                    className="w-full pl-9 pr-3.5 py-2 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="ws-work-email-input" className="text-xs font-medium text-slate-300">
+                  Work email <span className="text-slate-500 font-normal">(optional)</span>
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                  <input
+                    id="ws-work-email-input"
+                    type="email"
+                    value={workEmailDraft}
+                    onChange={(e) => setWorkEmailDraft(e.target.value)}
+                    placeholder={user.email}
+                    className="w-full pl-9 pr-3.5 py-2 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Defaults to <span className="text-slate-300">{user.email}</span> if left blank.
+                </p>
+              </div>
+            </div>
+
+            {settingsError && <p className="text-xs text-red-400">{settingsError}</p>}
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="submit"
+                disabled={settingsSaving}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                {settingsSaving ? 'Saving...' : 'Save Workspace Details'}
+              </button>
+            </div>
+          </form>
+        )}
 
         {isSuspended && (
           <div className="rounded-lg bg-red-950/60 border border-red-700/50 px-4 py-3 text-xs text-red-200 flex items-center gap-2">
@@ -370,7 +580,12 @@ export function UserDashboard({
             <div className="flex items-center gap-2 overflow-x-auto pb-1">
               <button
                 type="button"
-                onClick={() => setSelectedPlatform('all')}
+                onClick={() => {
+                  setSelectedPlatform('all');
+                  if (!isAdminImpersonation) {
+                    trackEvent('platform_filter', { section: 'workspace_overview', label: 'all' });
+                  }
+                }}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   selectedPlatform === 'all'
                     ? 'bg-blue-600 text-white'
@@ -387,7 +602,12 @@ export function UserDashboard({
                     key={pid}
                     type="button"
                     disabled={!enabled}
-                    onClick={() => setSelectedPlatform(pid)}
+                    onClick={() => {
+                      setSelectedPlatform(pid);
+                      if (!isAdminImpersonation) {
+                        trackEvent('platform_filter', { section: 'workspace_overview', label: pid });
+                      }
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                       !enabled
                         ? 'bg-[#080E1D] text-slate-500 border border-slate-800/60 cursor-not-allowed'
