@@ -11,7 +11,6 @@ export type AdminAction =
   | 'update-security-settings'
   | 'clear-analytics'
   | 'impersonate-preview'
-  | 'user-telemetry'
   | 'revoke-session'
   | 'bi-report'
   | 'create-campaign'
@@ -54,25 +53,7 @@ export function checkActorSessionAccess(actor: ActorContext): RbacDecision {
       error: 'Only OWNER or appointed ADMIN accounts may access the governance console.',
     };
   }
-  // OWNER MUST satisfy aal2 MFA whenever MFA is required OR enrolled (zero passcode bypasses)
-  if (actor.role === 'OWNER' || actor.isOwner) {
-    if (!actor.mfaEnrolled && actor.requireOwnerMfa) {
-      return {
-        allowed: false,
-        status: 403,
-        code: 'MFA_ENROLLMENT_REQUIRED',
-        error: 'Platform OWNER must enroll a verified TOTP authenticator before entering the console.',
-      };
-    }
-    if (actor.aal !== 'aal2' && (actor.mfaEnrolled || actor.requireOwnerMfa)) {
-      return {
-        allowed: false,
-        status: 403,
-        code: 'MFA_REQUIRED',
-        error: 'Multi-factor authentication (aal2) verification is required for OWNER access.',
-      };
-    }
-  }
+  // TOTP QR enforcement removed so OWNER can authenticate via Email / Email OTP session
   return { allowed: true, status: 200 };
 }
 
@@ -162,7 +143,7 @@ export function authorizeAdminAction(params: {
     }
   }
 
-  if (params.action === 'impersonate-preview' || params.action === 'user-telemetry') {
+  if (params.action === 'impersonate-preview') {
     if (!params.target) {
       return { allowed: false, status: 404, error: 'Target workspace not found.' };
     }
@@ -177,7 +158,7 @@ export function authorizeAdminAction(params: {
       return {
         allowed: false,
         status: 403,
-        error: 'Administrators cannot inspect another administrator.',
+        error: 'Administrators cannot impersonate another administrator.',
       };
     }
   }
