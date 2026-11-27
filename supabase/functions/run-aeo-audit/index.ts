@@ -2,8 +2,14 @@
 // Deploy via: supabase functions deploy run-aeo-audit
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import {
+  MAX_RESPONSE_BYTES,
+  pinnedHttpsGet,
+  resolveAndPinPublicIp,
+  validateAuditTargetUrl,
+  type DnsResolver,
+} from './security.ts';
 
-const MAX_RESPONSE_BYTES = 262_144; // 256 KB cap
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const PLAN_MONTHLY_AUDIT_LIMITS: Record<string, number> = {
@@ -13,133 +19,34 @@ const PLAN_MONTHLY_AUDIT_LIMITS: Record<string, number> = {
   enterprise: 1000,
 };
 
+const denoResolver: DnsResolver = {
+  resolveA: (host) => Deno.resolveDns(host, 'A'),
+  resolveAaaa: (host) => Deno.resolveDns(host, 'AAAA'),
+  resolveCname: (host) => Deno.resolveDns(host, 'CNAME'),
+};
+
 function buildCorsHeaders(req: Request): Record<string, string> {
-  const configuredOrigin = (
+  const configured = (
     Deno.env.get('ALLOWED_ORIGIN') ||
+    Deno.env.get('ALLOWED_ORIGINS') ||
     Deno.env.get('APP_URL') ||
     ''
-  ).trim();
+  )
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
   const reqOrigin = (req.headers.get('Origin') || '').trim();
-  const allowOrigin =
-    configuredOrigin && reqOrigin === configuredOrigin
+  const matched =
+    reqOrigin && (configured.includes(reqOrigin) || reqOrigin === 'http://localhost:3000')
       ? reqOrigin
-      : configuredOrigin || reqOrigin || 'https://localhost';
+      : configured[0] || 'https://localhost';
 
   return {
-    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Origin': matched,
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     Vary: 'Origin',
   };
-}
-
-function isBlockedIpv4(ip: string): boolean {
-  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!match) return true;
-  const nums = match.slice(1).map(Number);
-  if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const [a, b] = nums;
-  return (
-    a === 0 || // 0.0.0.0/8
-    a === 10 || // RFC1918
-    a === 127 || // Loopback
-    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
-    (a === 169 && b === 254) || // Link-local & cloud metadata 169.254.169.254
-    (a === 172 && b >= 16 && b <= 31) || // RFC1918
-    (a === 192 && b === 168) || // RFC1918
-    (a === 192 && b === 0) ||
-    (a === 198 && (b === 18 || b === 19)) || // Benchmarking
-    a >= 224 // Multicast & reserved
-  );
-}
-
-function isBlockedIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
-  if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
-    return true; // Link-local fe80::/10
-  }
-  if (lower.startsWith('ff')) return true; // Multicast
-  if (lower.startsWith('::ffff:')) {
-    const mappedV4 = lower.slice(7);
-    return isBlockedIpv4(mappedV4);
-  }
-  return false;
-}
-
-function isBlockedHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/\.$/, '');
-  if (
-    !lower ||
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.arpa') ||
-    !lower.includes('.')
-  ) {
-    return true;
-  }
-  // Reject raw IPv4 / IPv6 / decimal / hex IP literals outright
-  if (/^\d+$/.test(lower) || /^0x[0-9a-f]+$/i.test(lower)) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(lower)) return true;
-  if (lower.includes(':')) return true;
-  return false;
-}
-
-async function resolveAndVerifyPublicDns(hostname: string): Promise<boolean> {
-  let validCount = 0;
-
-  try {
-    const aRecords = await Deno.resolveDns(hostname, 'A');
-    for (const ip of aRecords) {
-      if (isBlockedIpv4(ip)) return false;
-      validCount += 1;
-    }
-  } catch {
-    // No A record or lookup skipped
-  }
-
-  try {
-    const aaaaRecords = await Deno.resolveDns(hostname, 'AAAA');
-    for (const ip of aaaaRecords) {
-      if (isBlockedIpv6(ip)) return false;
-      validCount += 1;
-    }
-  } catch {
-    // No AAAA record or lookup skipped
-  }
-
-  return validCount > 0;
-}
-
-function isDomainAuthorizedForWorkspace(targetHost: string, workspaceDomain: string): boolean {
-  const cleanTarget = targetHost.toLowerCase().replace(/^www\./, '');
-  const cleanWs = workspaceDomain.toLowerCase().trim().replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
-  if (!cleanWs) return false;
-  return cleanTarget === cleanWs || cleanTarget.endsWith(`.${cleanWs}`);
-}
-
-async function readTextBounded(res: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
-  if (!res.body) return '';
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let total = 0;
-  let output = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      output += decoder.decode(value.slice(0, maxBytes - (total - value.byteLength)), { stream: false });
-      await reader.cancel();
-      break;
-    }
-    output += decoder.decode(value, { stream: true });
-  }
-  return output;
 }
 
 Deno.serve(async (req) => {
@@ -164,7 +71,7 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SECRET_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
     const authHeader = req.headers.get('Authorization') ?? '';
 
-    if (!supabaseUrl || !supabaseAnonKey) {
+    if (!supabaseUrl || !supabaseAnonKey || !supabaseSecretKey) {
       return new Response(JSON.stringify({ error: 'Server configuration error.' }), {
         status: 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -244,48 +151,24 @@ Deno.serve(async (req) => {
       }
     }
 
-    const normalizedInput = rawDomain.startsWith('http') ? rawDomain : `https://${rawDomain}`;
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(normalizedInput);
-    } catch {
-      return new Response(JSON.stringify({ error: 'Malformed domain format.' }), {
-        status: 400,
+    const urlCheck = validateAuditTargetUrl(rawDomain, workspace.domain);
+    if (!urlCheck.ok) {
+      return new Response(JSON.stringify({ error: urlCheck.error }), {
+        status: urlCheck.status,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
-    if (
-      parsedUrl.protocol !== 'https:' ||
-      parsedUrl.username ||
-      parsedUrl.password ||
-      (parsedUrl.port && parsedUrl.port !== '443') ||
-      isBlockedHostname(parsedUrl.hostname)
-    ) {
-      return new Response(JSON.stringify({ error: 'Only public HTTPS domains on port 443 are permitted.' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
-
-    if (!isDomainAuthorizedForWorkspace(parsedUrl.hostname, workspace.domain)) {
-      return new Response(
-        JSON.stringify({
-          error: 'Audits are restricted to the domain registered on this workspace.',
-        }),
-        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    const dnsSafe = await resolveAndVerifyPublicDns(parsedUrl.hostname);
-    if (!dnsSafe) {
+    // Atomic DNS lookup + pinning to a verified public IP eliminates DNS rebinding (TOCTOU)
+    const pinned = await resolveAndPinPublicIp(urlCheck.hostname, denoResolver);
+    if (!pinned) {
       return new Response(
         JSON.stringify({ error: 'Target hostname failed public network validation.' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 
-    const targetHost = parsedUrl.hostname;
+    const targetHost = urlCheck.hostname;
     const findings: Array<{
       workspace_id: string;
       category: string;
@@ -296,13 +179,16 @@ Deno.serve(async (req) => {
       remediation: string;
     }> = [];
 
-    // 1. Check robots.txt without following external redirects
+    // 1. Check robots.txt over pinned TLS IP (no redirects, no second DNS resolution)
     try {
-      const robotsRes = await fetch(`https://${targetHost}/robots.txt`, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(4000),
+      const robotsRes = await pinnedHttpsGet({
+        hostname: targetHost,
+        pinnedIp: pinned.ip,
+        path: '/robots.txt',
+        timeoutMs: 4000,
+        maxBytes: MAX_RESPONSE_BYTES,
       });
-      const robotsTxt = robotsRes.status === 200 ? await readTextBounded(robotsRes) : '';
+      const robotsTxt = robotsRes.status === 200 ? robotsRes.body : '';
       const blocksAi =
         /Disallow:\s*\/\s*$/im.test(robotsTxt) &&
         /OAI-SearchBot|PerplexityBot|GPTBot|ClaudeBot/i.test(robotsTxt);
@@ -335,13 +221,16 @@ Deno.serve(async (req) => {
       });
     }
 
-    // 2. Inspect Homepage JSON-LD & Canonical metadata (redirect: manual prevents redirect SSRF)
+    // 2. Inspect Homepage JSON-LD & Canonical metadata over pinned TLS IP
     try {
-      const htmlRes = await fetch(`https://${targetHost}/`, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(5000),
+      const htmlRes = await pinnedHttpsGet({
+        hostname: targetHost,
+        pinnedIp: pinned.ip,
+        path: '/',
+        timeoutMs: 5000,
+        maxBytes: MAX_RESPONSE_BYTES,
       });
-      const html = htmlRes.status >= 200 && htmlRes.status < 300 ? await readTextBounded(htmlRes) : '';
+      const html = htmlRes.status >= 200 && htmlRes.status < 300 ? htmlRes.body : '';
       const hasJsonLd = /application\/ld\+json/i.test(html);
       const hasCanonical = /rel=["']canonical["']/i.test(html);
 
@@ -375,26 +264,30 @@ Deno.serve(async (req) => {
         remediation: `Add <link rel="canonical" href="https://${targetHost}/" />.`,
       });
     } catch {
-      // Unreachable target handled safely without leaking internal error details
+      // Unreachable target handled safely without leaking internal details
     }
 
-    const adminClient = supabaseSecretKey
-      ? createClient(supabaseUrl, supabaseSecretKey, {
-          auth: { persistSession: false, autoRefreshToken: false },
-        })
-      : userClient;
+    const adminClient = createClient(supabaseUrl, supabaseSecretKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
 
     if (findings.length > 0) {
       await adminClient.from('audit_findings').insert(findings);
     }
 
-    await adminClient
-      .from('workspaces')
-      .update({
-        audit_runs_used_month: usedThisMonth + 1,
-        last_audit_at: new Date().toISOString(),
-      })
-      .eq('id', workspace.id);
+    await Promise.all([
+      adminClient
+        .from('workspaces')
+        .update({
+          audit_runs_used_month: usedThisMonth + 1,
+          last_audit_at: new Date().toISOString(),
+        })
+        .eq('id', workspace.id),
+      adminClient
+        .from('profiles')
+        .update({ last_active_at: new Date().toISOString() })
+        .eq('id', userData.user.id),
+    ]);
 
     return new Response(
       JSON.stringify({

@@ -124,3 +124,171 @@ export interface AdminAuthStatus {
   allowPreviewBootstrap: boolean;
   supabaseAuthEnabled: boolean;
 }
+
+export type DateRangePreset = '7d' | '30d' | '90d' | '12m' | 'custom';
+
+export interface BiPeriodDelta {
+  current: number;
+  previous: number;
+  deltaPct: number | null;
+}
+
+export interface BusinessIntelligenceReport {
+  generatedAt: string;
+  range: {
+    preset: DateRangePreset;
+    startIso: string;
+    endIso: string;
+    prevStartIso: string;
+    prevEndIso: string;
+    days: number;
+  };
+  dataAvailability: {
+    hasCustomers: boolean;
+    hasSubscriptionEvents: boolean;
+    hasCampaignSpend: boolean;
+    hasTrafficData: boolean;
+    hasChurnHistory: boolean;
+  };
+  customerAnalytics: {
+    totalCustomers: number;
+    newRegistrations: BiPeriodDelta;
+    activeCustomers: number;
+    inactiveCustomers: number;
+    suspendedCustomers: number;
+    dormantCustomers: number;
+    customerGrowthPct: number | null;
+    acquisitionPerDay: number;
+    visitorToCustomerRatePct: number | null;
+  };
+  churnAnalytics: {
+    customerChurnRatePct: number | null;
+    subscriptionCancellations: BiPeriodDelta;
+    revenueChurnRatePct: number | null;
+    retentionRatePct: number | null;
+    observedMeanTenureMonths: number | null;
+    estimatedLifespanMonths: number | null;
+    estimatedLtvDollars: number | null;
+    cancellationReasons: Array<{ reason: string; count: number; sharePct: number }>;
+  };
+  revenueAnalytics: {
+    mrrDollars: number;
+    arrDollars: number;
+    arpuPaidDollars: number | null;
+    arpuTotalDollars: number | null;
+    upgradesCount: number;
+    expansionMrrDollars: number;
+    downgradesCount: number;
+    contractionMrrDollars: number;
+    churnedMrrDollars: number;
+    netMrrMovementDollars: number;
+    recognizedRevenuePeriodDollars: number;
+    projectedMrr3MonthsDollars: number | null;
+    projectedArr12MonthsDollars: number | null;
+    monthlyNetGrowthRatePct: number | null;
+  };
+  marketingPerformance: {
+    websiteTraffic: BiPeriodDelta;
+    leadGeneration: BiPeriodDelta;
+    auditLeads: number;
+    registerLeads: number;
+    leadToCustomerRatePct: number | null;
+    visitorToLeadRatePct: number | null;
+    totalSpendDollars: number;
+    cacDollars: number | null;
+    marketingRoiPct: number | null;
+    channels: Array<{
+      channel: string;
+      visits: number;
+      leads: number;
+      customersAcquired: number;
+      spendDollars: number;
+      cacDollars: number | null;
+      attributedMrrDollars: number;
+      conversionPct: number | null;
+      roiPct: number | null;
+    }>;
+    campaigns: Array<{
+      id: string;
+      channel: string;
+      campaignName: string;
+      spendDollars: number;
+      periodStart: string;
+      periodEnd: string;
+      notes: string;
+    }>;
+  };
+  subscriptionAnalytics: {
+    payingCustomers: number;
+    planDistribution: Array<{
+      plan: PlanTier;
+      label: string;
+      count: number;
+      sharePct: number;
+      mrrDollars: number;
+    }>;
+    mostPopularPlan: string | null;
+    trialStarts: number;
+    trialConversions: number;
+    trialToPaidRatePct: number | null;
+    renewalsSucceeded: number;
+    failedRenewals: number;
+    renewalRatePct: number | null;
+    subscriptionUpgrades: number;
+  };
+  growthIntelligence: {
+    timeSeries: Array<{
+      bucketLabel: string;
+      isForecast: boolean;
+      registrations: number;
+      cancellations: number;
+      traffic: number;
+      leads: number;
+      mrrDollars: number;
+      netMrrDeltaDollars: number;
+    }>;
+    periodComparison: Array<{
+      metric: string;
+      current: number;
+      previous: number;
+    }>;
+    churnPredictions: Array<{
+      maskedContact: string;
+      company: string;
+      domain: string;
+      plan: string;
+      mrrDollars: number;
+      riskScore: number;
+      riskLevel: 'High' | 'Elevated' | 'Moderate';
+      signals: string[];
+    }>;
+    retentionOpportunities: Array<{
+      maskedContact: string;
+      company: string;
+      domain: string;
+      plan: string;
+      opportunityType: 'Upgrade Ready' | 'Dormant Paid Check-In' | 'Renewal Recovery';
+      detail: string;
+    }>;
+    highValueCustomers: Array<{
+      maskedContact: string;
+      company: string;
+      domain: string;
+      plan: string;
+      mrrDollars: number;
+      tenureMonths: number;
+      realizedRevenueDollars: number;
+      auditRunsUsedMonth: number;
+    }>;
+  };
+  marketingStrategy: {
+    recommendations: Array<{
+      id: string;
+      category: 'Growth Opportunity' | 'Weak Channel' | 'Target Segment' | 'Churn Reduction';
+      priority: 'High' | 'Medium';
+      title: string;
+      evidence: string;
+      action: string;
+    }>;
+  };
+}

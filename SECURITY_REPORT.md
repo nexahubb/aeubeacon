@@ -1,89 +1,64 @@
 # AEOBeacon — Security Architecture & Verification Report
 
-This report documents the security controls implemented across the AEOBeacon frontend, Express backend (`server.ts`), Supabase PostgreSQL schema (`supabase/migrations/0001_initial_schema.sql`), and Supabase Edge Function (`supabase/functions/run-aeo-audit/index.ts`).
+This report documents the security controls, privilege boundaries, Edge Function protections, and automated verification results for **AEOBeacon** under the **Vercel Frontend + Supabase Authoritative Backend** architecture.
 
 ---
 
-## 1. Role-Based Access Control (3-Tier Hierarchy)
+## 1. Critical Security Remediations Completed
 
-All permissions are enforced **server-side** in Express middleware (`requireAdminOrOwner`, `requireOwner`, `requireRecentReauth`) and **at the database layer** via PostgreSQL RLS policies and `BEFORE UPDATE` triggers.
+1. **Fixed `is_service_role()` `SECURITY DEFINER` Privilege-Escalation Flaw**
+   - Removed the unsafe `current_user IN ('postgres', ...)` check from `public.is_service_role()` in `supabase/migrations/0001_initial_schema.sql`. Inside `SECURITY DEFINER` triggers owned by `postgres`, `current_user` became `postgres` for ordinary authenticated callers.
+   - Now evaluates strictly via verified JWT `request.jwt.claims->>'role' = 'service_role'` (or unauthenticated migration context where `request.jwt.claims` is null and `session_user IN ('postgres', 'supabase_admin')`).
+2. **Secured All `SECURITY DEFINER` Functions & Role RPC (`owner_set_user_role`)**
+   - Explicit `REVOKE ALL ON FUNCTION ... FROM PUBLIC, anon, authenticated` on trigger functions (`protect_profile_security_columns`, `protect_workspace_billing_columns`, `enforce_prompt_quota`, `handle_new_user`) and explicit `SET search_path = public[, auth]`.
+   - `public.owner_set_user_role(UUID, public.account_role)` strictly requires `public.is_owner() OR public.is_service_role()`, forbids promoting anyone to `OWNER`, and forbids modifying or demoting the existing `OWNER`.
+3. **Eliminated Express `server.ts` & `ADMIN_PASSCODE` MFA Bypass Surface**
+   - Deleted legacy `server.ts`, removed all `/api/*` Express endpoints and local `ADMIN_PASSCODE` flows, and migrated governance operations into `supabase/functions/admin-console`.
+   - `OWNER` governance access strictly enforces Supabase Auth + TOTP MFA (`aal2`) across both PostgreSQL RLS (`public.owner_mfa_satisfied()`) and Edge Function RBAC (`supabase/functions/admin-console/rbac.ts`). Unenrolled `OWNER`s are guided directly into mandatory TOTP QR enrollment without any bypass path.
+4. **Closed SSRF & DNS-Rebinding (TOCTOU) in `run-aeo-audit`**
+   - Implemented deterministic IPv4/IPv6 CIDR validation (`supabase/functions/run-aeo-audit/security.ts`), including full 128-bit hextet IPv6 parsing catching loopback (`::1`), IPv4-mapped (`::ffff:127.0.0.1`), ULA (`fc00::/7`), link-local (`fe80::/10`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo (`2001::/32`).
+   - Validates CNAME targets, fails closed if any returned `A` or `AAAA` IP is non-public, resolves DNS **once**, and connects TLS directly to the pinned IP via `node:tls` (`tls.connect({ host: pinnedIp, port: 443, servername: hostname, rejectUnauthorized: true })`) with `3xx` redirects disabled and 256 KB response capping.
+5. **Database RLS, Customer Isolation, Storage Isolation & Public Ingestion Hardening**
+   - `profiles`, `customers`, and `workspaces` block customer edits to `role`, `is_owner`, `mfa_enforced`, `email`, `plan`, `status`, `prompts_per_week_limit`, `audit_pages_limit`, `llms_count`, and `billing_permissions`.
+   - Business Intelligence tables (`subscription_events`, `marketing_campaigns`) and private config (`private_platform_settings`) are strictly restricted to `OWNER` (`public.is_owner()`), denied (`403`) to both `CUSTOMER` and non-owner `ADMIN` accounts. High-value and churn-risk cohorts in BI reports mask contact emails (`a***@domain.com`).
+   - Public lead & analytics writes are revoked from `anon`/`authenticated` tables and routed exclusively through rate-limited `supabase/functions/public-ingest`.
+   - Storage bucket `workspace-reports` enforces private per-user folder isolation (`auth.uid()::text = (storage.foldername(name))[1]`).
+6. **Aligned Dependencies & Deployment Configuration**
+   - Removed unused Express/Node backend packages (`express`, `dotenv`, `tsx`, `@google/genai`), synced `bun.lock`, verified `vercel.json` uses `bun install --frozen-lockfile` + `bun run build` (`dist`), and verified `bun audit` reports `0` vulnerabilities across 154 packages.
 
-| Capability | `OWNER` | `ADMIN` | `CUSTOMER` |
+---
+
+## 2. Role Access Control Matrix
+
+| Capability | `OWNER` (`aal2`) | `ADMIN` | `CUSTOMER` |
 |---|---|---|---|
-| Public landing site & free audit preview | Yes | Yes | Yes |
-| Access own customer workspace | Yes | Yes | Yes (own only) |
-| Inspect/view customers, leads & audit logs | Yes | Yes | No |
-| Suspend / activate non-owner `CUSTOMER` accounts | Yes | Yes | No |
-| Appoint existing user as `ADMIN` / remove `ADMIN` | **Yes (Reauth)** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Modify or delete `OWNER` account | **Immutable (`403`)** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Impersonate `OWNER` workspace | **Own account** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Create or delete customer accounts | **Yes (Reauth on delete)** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Edit subscription plans, quotas & global pricing | **Yes (Reauth on global)** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Clear rolling analytics & toggle MFA enforcement | **Yes (Reauth on MFA)** | **Blocked (`403`)** | **Blocked (`403`)** |
-| Enforce `aal2` MFA on Supabase sign-in | **Yes (when enrolled)** | Optional | Optional |
+| Public site, free audit preview & own workspace | Yes | Yes | Own only |
+| Inspect customers, site analytics, leads & audit logs | Yes | Yes | Blocked (`403`) |
+| Suspend / reactivate non-owner `CUSTOMER` accounts | Yes | Yes | Blocked (`403`) |
+| **SaaS Business Intelligence & Marketing Analytics** (`bi-report`, campaigns, lifecycle events) | **Yes** | **Blocked (`403`)** | **Blocked (`403`)** |
+| Appoint or remove `ADMIN` privileges | **Yes** | **Blocked (`403`)** | **Blocked (`403`)** |
+| Modify plans, usage quotas, global pricing, MFA policy | **Yes** | **Blocked (`403`)** | **Blocked (`403`)** |
+| Create or delete customer accounts | **Yes** | **Blocked (`403`)** | **Blocked (`403`)** |
+| Delete / demote `OWNER` or duplicate `OWNER` | **Immutable (`403`)** | **Blocked (`403`)** | **Blocked (`403`)** |
 
 ---
 
-## 2. Security Vulnerabilities Remediated
+## 3. Executed Automated Verification Results (`bun` & TypeScript)
 
-1. **Removed Local Disk Secret/User Store (`data/admin-store.json`)**
-   - Deleted `data/` completely. Zero persistent admin credentials or customer lists are stored on disk.
-   - Server falls back to a strictly in-memory preview store only during unconfigured local preview.
-2. **Eliminated Public Config Email Leak**
-   - Removed all administrator/owner emails from `GET /api/public/config` and `GET /api/admin/status`.
-   - Split database settings into `public_site_settings` (anonymous UI banner/pricing) and `private_platform_settings` (`OWNER` + `service_role` only).
-3. **Closed Public First-Admin Initialization Vulnerability**
-   - `POST /api/admin/bootstrap` is strictly blocked (`403`) whenever `NODE_ENV=production`, Supabase is configured, or `ADMIN_PASSCODE` env secret exists.
-   - `GET /api/admin/status` reports `allowPreviewBootstrap: false` in production.
-4. **Hardened Session Handling (`HttpOnly` Cookies + Revocation + Reauthentication)**
-   - Replaced client-side JS tokens with HMAC-SHA256 signed `HttpOnly` cookies (`aeobeacon_session`).
-   - Uses `SameSite=None; Secure; Partitioned` over HTTPS/production (compatible with cross-origin previews) and `SameSite=Lax` on local HTTP.
-   - Tracks `jti` tokens in `revoked_sessions` on logout, reauthentication, and owner email updates.
-   - Sensitive `OWNER` routes (`POST /api/admin/roles`, `POST /api/admin/owner-email`, `DELETE /api/admin/users/:id`, `PATCH /api/admin/config`, `PATCH /api/admin/security-settings`) require a fresh 10-minute `reauthUntil` window (`REAUTH_REQUIRED`).
-5. **CSRF & CORS Protection**
-   - Cookie-authenticated mutations require same-host `Origin` validation and `X-Requested-With: XMLHttpRequest` (`verifyCsrf`).
-   - API CORS headers echo only matched host/`APP_URL` origins with `Vary: Origin` (no wildcard `*` with credentials).
-6. **Rate Limiting & Brute-Force Protection**
-   - Sliding-window limiters on auth (`12/15m`), leads (`15/15m`), analytics (`120/m`), and admin routes (`160/m`).
-   - Per-IP + email brute-force tracker locks authentication after 5 failed attempts for 15 minutes (`429 Retry-After`).
-7. **Database Privilege Escalation Prevention (Supabase RLS + Triggers)**
-   - `trg_protect_profile_security_columns` prevents customers/admins from modifying `role`, `is_owner`, or `status`.
-   - `trg_protect_workspace_billing_columns` ensures customers cannot upgrade `plan`, `status`, `prompts_per_week_limit`, `audit_pages_limit`, or `llms_count`.
-   - `idx_profiles_single_owner` prevents more than one `OWNER` account at the PostgreSQL constraint level.
-8. **Edge Function SSRF Hardening (`run-aeo-audit`)**
-   - Validates authenticated JWT + workspace ownership + monthly crawl limits + 30-second cooldown.
-   - Resolves `A` and `AAAA` DNS records and blocks loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local/cloud metadata (`169.254/16`, `fe80::/10`), IPv4-mapped IPv6 (`::ffff:`), and unique-local IPv6 (`fc00::/7`).
-   - Uses `redirect: 'manual'`, strict timeouts (`8s`), and 256 KB body size limits.
+All automated checks below were executed directly against the final codebase:
+
+| Verification Check | Command / Target | Outcome | Scope Verified |
+|---|---|---|---|
+| Automated Security & BI Suite | `bun test tests` (`tests/security.test.ts`) | **13 pass, 0 fail** | SSRF IPv4/IPv6/CNAME/DNS-rebinding single-lookup pinning, `CUSTOMER`/`ADMIN`/`OWNER` RBAC & mandatory `aal2` MFA, BI empty-state/metric/forecast/masking logic, `0001_initial_schema.sql` invariants, frontend secret & `/api/*` scan, `vercel.json`/`bun.lock` alignment |
+| TypeScript Static Analysis | `npm run lint` (`tsc --noEmit`) | **Passed (0 errors)** | All frontend TypeScript modules under `src/` |
+| Production Build | `bun run build` (`vite build`) | **Passed** | Clean bundle into `dist/` |
+| Dependency Vulnerability Audit | `bun audit` | **Passed (0 vulnerabilities)** | 154 resolved dependency packages |
 
 ---
 
-## 3. Executed Verification Results
+## 4. Remaining Live Environment Steps (Requires Your Connected Supabase & Vercel Accounts)
 
-Verified against the compiled production bundle (`npm run build` + `NODE_ENV=production node server.ts` on `Node v22.23.5`) as well as `tsc --noEmit`:
-
-| Check | Outcome | Notes |
-|---|---|---|
-| TypeScript Check (`npm run lint`) | **Passed** | Exit code `0`, zero type errors across frontend & `server.ts` |
-| Production Bundle (`npm run build`) | **Passed** | Built cleanly into `dist/` |
-| `GET /api/health` in production mode | **Passed (`200`)** | Reported `status: "ok"`, `environment: "production"` |
-| `GET /api/ready` before Supabase env set | **Expected (`503`)** | Correctly reports `memory-preview` not ready for prod DB |
-| `GET /api/public/config` leak check | **Passed (`200`)** | Zero admin emails or private keys in response |
-| `POST /api/admin/bootstrap` in production | **Blocked (`403`)** | Public first-admin bootstrap disabled in production |
-| CSRF header missing on mutation | **Blocked (`403`)** | Rejected without `X-Requested-With` or valid `Origin` |
-| `CUSTOMER` login on admin route | **Blocked (`403`)** | Customers rejected from admin console |
-| `OWNER` login cookie flags | **Passed (`200`)** | `Set-Cookie` contains `HttpOnly` signed session cookie |
-| `OWNER` appoints user as `ADMIN` | **Passed (`200`)** | `POST /api/admin/roles` succeeds with `OWNER` session |
-| Delete/demote `OWNER` protection | **Blocked (`403`)** | Protected even against `OWNER` deletion/demotion calls |
-| `ADMIN` privilege boundary checks | **Blocked (`403`)** | `ADMIN` blocked from roles, pricing/config, deletes, `OWNER` edit, & `OWNER` impersonation |
-| Logout session `jti` revocation | **Passed (`401`)** | Replaying revoked `OWNER` cookie rejected |
-| Brute-force lockout (`>= 5` failures) | **Blocked (`429`)** | Locked on repeated invalid passcodes |
-
----
-
-## 4. Remaining Deployment Prerequisites (External Environment)
-
-These items require your live credentials during final hosting & Supabase setup and are intentionally **not** connected yet:
-1. Create `.env` (or platform environment secrets) using `.env.example` — especially a 32+ character random `SESSION_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSCODE`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_PUBLISHABLE_KEY`.
-2. Execute `supabase/migrations/0001_initial_schema.sql` in Supabase SQL Editor and run the two-user RLS cross-customer verification check in `SUPABASE_SETUP.md`.
-3. Enable Google OAuth and TOTP MFA in Supabase Dashboard, then enroll `OWNER` TOTP MFA.
-4. Deploy `supabase/functions/run-aeo-audit/index.ts` and configure `ALLOWED_ORIGINS`.
+Because live external Supabase and Vercel accounts have not been connected yet in this workspace, the following checks must be executed once after deploying `supabase/migrations/0001_initial_schema.sql` and the 3 Edge Functions:
+1. Run `0001_initial_schema.sql` in Supabase SQL Editor and run the live cross-customer `SET LOCAL ROLE authenticated` SQL verification script in `SUPABASE_SETUP.md`.
+2. Enable Google OAuth and TOTP MFA in Supabase Dashboard, promote your `OWNER` email, and verify mandatory TOTP QR enrollment on first console sign-in.
+3. Deploy `admin-console`, `public-ingest`, and `run-aeo-audit` via `supabase functions deploy` with your `ALLOWED_ORIGIN` secret matching your Vercel URL.

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { ShieldCheck, LayoutDashboard, Globe, LogOut } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
+import { TrustedBySection } from './components/TrustedBySection';
 import { ProblemSection } from './components/ProblemSection';
 import { WorkflowSection } from './components/WorkflowSection';
 import { OnboardingModal, OnboardingMode } from './components/OnboardingModal';
@@ -14,14 +15,23 @@ import { UserDashboard } from './components/UserDashboard';
 import { initWebVitalsMonitoring } from './lib/analytics';
 import { getSupabaseClient, isSupabaseConfigured } from './lib/supabaseClient';
 import {
+  callAdminConsole,
   fetchCurrentProfile,
+  fetchPublicSiteConfig,
   fetchUserWorkspaces,
+  revokeAndSignOutAdmin,
   signOutSupabase,
+  verifyAdminConsoleSession,
 } from './lib/supabaseApi';
 import type { AdminSessionUser, ManagedUser, SiteConfig } from './types/admin';
 
 const CapabilitiesSuite = lazy(() =>
   import('./components/CapabilitiesSuite').then((m) => ({ default: m.CapabilitiesSuite }))
+);
+const MultiDevicePreviewSection = lazy(() =>
+  import('./components/MultiDevicePreviewSection').then((m) => ({
+    default: m.MultiDevicePreviewSection,
+  }))
 );
 const UseCasesSection = lazy(() =>
   import('./components/UseCasesSection').then((m) => ({ default: m.UseCasesSection }))
@@ -78,35 +88,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetch('/api/public/config')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { siteConfig?: SiteConfig } | null) => {
-        if (data?.siteConfig) {
-          setSiteConfig(data.siteConfig);
-        }
+    if (!isSupabaseConfigured()) return;
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    fetchPublicSiteConfig()
+      .then((cfg) => {
+        if (cfg) setSiteConfig(cfg);
       })
       .catch(() => {
         // Non-blocking config load
       });
-
-    // Restore HttpOnly cookie session if present
-    fetch('/api/admin/session', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { authenticated?: boolean; user?: AdminSessionUser } | null) => {
-        if (data?.authenticated && data.user) {
-          setAdminUser(data.user);
-        }
-      })
-      .catch(() => {
-        // Non-blocking session probe
-      });
-  }, []);
-
-  // Hydrate Supabase Auth session if configured
-  useEffect(() => {
-    if (!isSupabaseConfigured()) return;
-    const client = getSupabaseClient();
-    if (!client) return;
 
     const hydrate = async () => {
       const [profile, workspaces] = await Promise.all([
@@ -131,6 +123,17 @@ export default function App() {
           createdAt: ws.created_at,
         });
       }
+
+      if (profile && (profile.role === 'OWNER' || profile.role === 'ADMIN')) {
+        const check = await verifyAdminConsoleSession();
+        if (check.user) {
+          setAdminUser(check.user);
+        } else {
+          setAdminUser(null);
+        }
+      } else {
+        setAdminUser(null);
+      }
     };
 
     void hydrate();
@@ -141,6 +144,9 @@ export default function App() {
         void hydrate();
       } else {
         setSupabaseUser(null);
+        setAdminUser(null);
+        setActiveUser(null);
+        setViewMode('public');
       }
     });
 
@@ -241,22 +247,13 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch('/api/admin/impersonate', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({}),
-      });
-      if (res.status === 401) {
+      const res = await callAdminConsole<{ user?: ManagedUser }>('impersonate-preview', {});
+      if (res.status === 401 || res.code === 'MFA_REQUIRED' || res.code === 'MFA_ENROLLMENT_REQUIRED') {
         handleLockSession();
         return;
       }
-      const data = (await res.json()) as { user?: ManagedUser };
-      if (data.user) {
-        setActiveUser(data.user);
+      if (res.data?.user) {
+        setActiveUser(res.data.user);
         setViewMode('user');
       }
     } catch {
@@ -267,12 +264,9 @@ export default function App() {
   const handleLockSession = () => {
     setAdminUser(null);
     setActiveUser(null);
+    setSupabaseUser(null);
     setViewMode('public');
-    fetch('/api/admin/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    }).catch(() => {});
+    void revokeAndSignOutAdmin();
   };
 
   const ownerSwitcherBar = adminUser ? (
@@ -441,6 +435,8 @@ export default function App() {
           onExploreDemo={() => handleExploreDemo('visibility')}
         />
 
+        <TrustedBySection />
+
         <ProblemSection />
 
         <WorkflowSection />
@@ -450,6 +446,11 @@ export default function App() {
             onStartFree={(sec) => openRegistration(sec)}
             onRunAudit={(sec) => openFreeAudit(sec)}
             onJumpToDemo={(tab) => handleExploreDemo(tab)}
+          />
+
+          <MultiDevicePreviewSection
+            onStartFree={(sec) => openRegistration(sec)}
+            onExploreDemo={() => handleExploreDemo('visibility')}
           />
 
           <UseCasesSection onStartFree={(sec) => openRegistration(sec)} />

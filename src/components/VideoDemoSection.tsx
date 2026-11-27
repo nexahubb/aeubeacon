@@ -154,11 +154,11 @@ export function VideoDemoSection({
   const containerRef = useRef<HTMLDivElement>(null);
   const nativeVideoRef = useRef<HTMLVideoElement>(null);
 
-  const [hasStarted, setHasStarted] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [hasStarted, setHasStarted] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [captionsOn, setCaptionsOn] = useState(true);
-  const [loopPreview, setLoopPreview] = useState(false);
+  const [loopPreview, setLoopPreview] = useState(true);
   const [playbackRate, setPlaybackRate] = useState<1 | 1.5>(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showIntegrationGuide, setShowIntegrationGuide] = useState(false);
@@ -397,12 +397,19 @@ export function VideoDemoSection({
               <video
                 ref={nativeVideoRef}
                 poster={POSTER_IMAGE_PATH}
-                preload="none"
+                preload="metadata"
+                autoPlay
+                muted
                 loop={loopPreview}
                 playsInline
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                 onEnded={() => {
-                  setIsPlaying(false);
+                  if (loopPreview && nativeVideoRef.current) {
+                    nativeVideoRef.current.currentTime = 0;
+                    nativeVideoRef.current.play().catch(() => {});
+                  } else {
+                    setIsPlaying(false);
+                  }
                   if (!completedTrackedRef.current) {
                     completedTrackedRef.current = true;
                     trackEvent('demo_video_complete', {

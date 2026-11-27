@@ -3,17 +3,18 @@ import {
   X,
   Lock,
   ShieldCheck,
-  KeyRound,
   Loader2,
   AlertCircle,
   Smartphone,
+  QrCode,
 } from 'lucide-react';
-import type { AdminAuthStatus, AdminSessionUser } from '../types/admin';
+import type { AdminSessionUser } from '../types/admin';
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import {
-  exchangeSupabaseTokenForConsoleSession,
-  getVerifiedTotpFactorId,
+  enrollOwnerTotpMfa,
+  getMfaAssuranceInfo,
   signInWithSupabase,
+  verifyAdminConsoleSession,
   verifyOwnerTotpChallenge,
 } from '../lib/supabaseApi';
 
@@ -23,7 +24,7 @@ interface AdminAuthModalProps {
   onAuthenticated: (user: AdminSessionUser) => void;
 }
 
-type ConsoleLoginTab = 'passcode' | 'supabase';
+type AuthStep = 'credentials' | 'mfa-verify' | 'mfa-enroll';
 
 export function AdminAuthModal({
   isOpen,
@@ -32,158 +33,155 @@ export function AdminAuthModal({
 }: AdminAuthModalProps) {
   const supabaseReady = isSupabaseConfigured();
 
-  const [status, setStatus] = useState<AdminAuthStatus | null>(null);
-  const [loadingStatus, setLoadingStatus] = useState(false);
-  const [loginTab, setLoginTab] = useState<ConsoleLoginTab>('passcode');
+  const [step, setStep] = useState<AuthStep>('credentials');
+  const [checkingExisting, setCheckingExisting] = useState(false);
 
   const [email, setEmail] = useState('');
-  const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
+
+  // Mandatory MFA state
   const [pendingFactorId, setPendingFactorId] = useState<string | null>(null);
+  const [enrollQrSvg, setEnrollQrSvg] = useState<string | null>(null);
+  const [enrollSecret, setEnrollSecret] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
+  // Probe if current Supabase session already qualifies or needs MFA elevation/enrollment
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
     setErrorMsg('');
-    setPasscode('');
-    setConfirmPasscode('');
     setPassword('');
     setMfaCode('');
     setPendingFactorId(null);
-    setLoadingStatus(true);
+    setEnrollQrSvg(null);
+    setEnrollSecret(null);
+    setStep('credentials');
 
-    fetch('/api/admin/status', { credentials: 'include' })
-      .then(async (res) => {
-        if (!res.ok) throw new Error('Unable to reach console verification endpoint.');
-        return (await res.json()) as AdminAuthStatus;
-      })
-      .then((data) => {
+    if (!supabaseReady) return;
+
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    setCheckingExisting(true);
+    client.auth
+      .getSession()
+      .then(async ({ data }) => {
+        if (cancelled || !data.session) return;
+        const check = await verifyAdminConsoleSession();
         if (cancelled) return;
-        setStatus(data);
-        if (data.supabaseAuthEnabled && data.mode === 'unclaimed') {
-          setLoginTab('supabase');
+        if (check.user) {
+          onAuthenticated(check.user);
+          return;
+        }
+        if (check.code === 'MFA_ENROLLMENT_REQUIRED') {
+          const enrolled = await enrollOwnerTotpMfa();
+          if (cancelled) return;
+          setPendingFactorId(enrolled.id);
+          setEnrollQrSvg(enrolled.totp?.qr_code ?? null);
+          setEnrollSecret(enrolled.totp?.secret ?? null);
+          setStep('mfa-enroll');
+        } else if (check.code === 'MFA_REQUIRED') {
+          const mfa = await getMfaAssuranceInfo();
+          if (cancelled) return;
+          if (mfa.verifiedTotpFactorId) {
+            setPendingFactorId(mfa.verifiedTotpFactorId);
+            setStep('mfa-verify');
+          }
         }
       })
-      .catch((err) => {
-        if (cancelled) return;
-        setErrorMsg(
-          err instanceof Error ? err.message : 'Unable to verify administrator status.'
-        );
+      .catch(() => {
+        // Stay on credentials screen
       })
       .finally(() => {
-        if (!cancelled) setLoadingStatus(false);
+        if (!cancelled) setCheckingExisting(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [isOpen]);
+  }, [isOpen, supabaseReady, onAuthenticated]);
 
   if (!isOpen) return null;
 
-  const isPreviewBootstrap = Boolean(status?.allowPreviewBootstrap);
-
-  const handlePasscodeSubmit = async (e: React.FormEvent) => {
+  const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const normalizedEmail = email.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-      setErrorMsg('Please enter a valid OWNER or ADMIN email address.');
+    if (!supabaseReady) {
+      setErrorMsg(
+        'Configure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to authenticate with Supabase.'
+      );
       return;
     }
 
-    if (isPreviewBootstrap) {
-      if (passcode.length < 8) {
-        setErrorMsg('Preview owner passcode must be at least 8 characters.');
-        return;
-      }
-      if (passcode !== confirmPasscode) {
-        setErrorMsg('Passcodes do not match.');
-        return;
-      }
-    } else if (!passcode) {
-      setErrorMsg('Please enter your administrator passcode.');
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || !password) {
+      setErrorMsg('Enter your authorized OWNER or ADMIN email and password.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const endpoint = isPreviewBootstrap ? '/api/admin/bootstrap' : '/api/admin/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ email: normalizedEmail, passcode }),
-      });
+      const authData = await signInWithSupabase(normalizedEmail, password);
+      if (!authData.session?.access_token) {
+        throw new Error('Authentication completed without an active session.');
+      }
 
-      const data = (await res.json()) as {
-        error?: string;
-        user?: AdminSessionUser;
-      };
-
-      if (!res.ok || !data.user) {
-        setErrorMsg(data.error || 'Authentication failed.');
+      const check = await verifyAdminConsoleSession();
+      if (check.user) {
+        onAuthenticated(check.user);
         return;
       }
 
-      onAuthenticated(data.user);
-    } catch {
-      setErrorMsg('Network error while verifying administrator credentials.');
+      if (check.code === 'MFA_ENROLLMENT_REQUIRED') {
+        const enrolled = await enrollOwnerTotpMfa();
+        setPendingFactorId(enrolled.id);
+        setEnrollQrSvg(enrolled.totp?.qr_code ?? null);
+        setEnrollSecret(enrolled.totp?.secret ?? null);
+        setStep('mfa-enroll');
+        return;
+      }
+
+      if (check.code === 'MFA_REQUIRED') {
+        const mfa = await getMfaAssuranceInfo();
+        if (!mfa.verifiedTotpFactorId) {
+          throw new Error('Verified TOTP MFA factor is required but none was found.');
+        }
+        setPendingFactorId(mfa.verifiedTotpFactorId);
+        setStep('mfa-verify');
+        return;
+      }
+
+      throw new Error(check.error || 'Access denied: account lacks OWNER or ADMIN privileges.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleSupabaseLogin = async (e: React.FormEvent) => {
+  const handleTotpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+
+    if (!pendingFactorId || !/^\d{6}$/.test(mfaCode.trim())) {
+      setErrorMsg('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      if (pendingFactorId) {
-        if (!/^\d{6}$/.test(mfaCode.trim())) {
-          setErrorMsg('Enter the 6-digit authenticator verification code.');
-          setSubmitting(false);
-          return;
-        }
-        await verifyOwnerTotpChallenge(pendingFactorId, mfaCode.trim());
-        const client = getSupabaseClient();
-        const { data } = await client!.auth.getSession();
-        const token = data.session?.access_token;
-        if (!token) throw new Error('Unable to refresh MFA session.');
-        const res = await exchangeSupabaseTokenForConsoleSession(token);
-        if (!res.user) throw new Error(res.error || 'MFA verification rejected.');
-        onAuthenticated(res.user);
-        return;
+      await verifyOwnerTotpChallenge(pendingFactorId, mfaCode.trim());
+      const check = await verifyAdminConsoleSession();
+      if (!check.user) {
+        throw new Error(check.error || 'MFA elevation was not accepted.');
       }
-
-      const authData = await signInWithSupabase(email.trim().toLowerCase(), password);
-      const token = authData.session?.access_token;
-      if (!token) throw new Error('Supabase sign-in succeeded without a session.');
-
-      const res = await exchangeSupabaseTokenForConsoleSession(token);
-      if (res.code === 'MFA_REQUIRED') {
-        const factorId = await getVerifiedTotpFactorId();
-        if (!factorId) {
-          throw new Error('MFA factor required, but no verified TOTP factor was found.');
-        }
-        setPendingFactorId(factorId);
-        return;
-      }
-      if (!res.user) {
-        throw new Error(res.error || 'Console access denied for this account.');
-      }
-      onAuthenticated(res.user);
+      onAuthenticated(check.user);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in.');
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid authenticator verification code.');
     } finally {
       setSubmitting(false);
     }
@@ -204,10 +202,10 @@ export function AdminAuthModal({
             </div>
             <div className="min-w-0">
               <h2 id="admin-auth-title" className="font-display text-sm font-bold text-white truncate">
-                {isPreviewBootstrap ? 'Local Preview Owner Setup' : 'Owner & Admin Sign-In'}
+                Owner &amp; Admin Governance Sign-In
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
-                HttpOnly Cookie · Role-Enforced Console
+                Supabase Auth · Mandatory OWNER AAL2 MFA
               </p>
             </div>
           </div>
@@ -223,223 +221,197 @@ export function AdminAuthModal({
         </div>
 
         <div className="p-5 sm:p-6 space-y-4">
-          {loadingStatus ? (
+          {checkingExisting ? (
             <div className="py-8 flex flex-col items-center justify-center gap-3 text-xs text-slate-400">
               <Loader2 className="w-5 h-5 animate-spin text-blue-400" />
-              <span>Checking console security status...</span>
+              <span>Verifying Supabase session &amp; MFA assurance...</span>
             </div>
-          ) : (
-            <>
-              {(supabaseReady || status?.supabaseAuthEnabled) && !isPreviewBootstrap && (
-                <div className="grid grid-cols-2 gap-1 p-1 bg-[#060B19] border border-slate-800 rounded-lg text-xs font-semibold">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoginTab('passcode');
-                      setErrorMsg('');
-                      setPendingFactorId(null);
-                    }}
-                    className={`py-1.5 rounded-md cursor-pointer ${
-                      loginTab === 'passcode'
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Passcode Access
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoginTab('supabase');
-                      setErrorMsg('');
-                    }}
-                    className={`py-1.5 rounded-md cursor-pointer ${
-                      loginTab === 'supabase'
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Supabase + MFA
-                  </button>
+          ) : step === 'mfa-enroll' ? (
+            <form onSubmit={handleTotpSubmit} className="space-y-4">
+              <div className="rounded-lg bg-amber-950/40 border border-amber-700/50 p-3 text-xs text-amber-200 leading-relaxed flex items-start gap-2">
+                <QrCode className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                <span>
+                  Mandatory OWNER MFA Enrollment: Scan this QR code in your authenticator app and
+                  enter the 6-digit code to activate AAL2 governance access.
+                </span>
+              </div>
+
+              {enrollQrSvg && (
+                <div className="flex justify-center">
+                  <div className="bg-white p-2.5 rounded-xl inline-block">
+                    <img src={enrollQrSvg} alt="Owner TOTP QR Code" className="w-36 h-36" />
+                  </div>
                 </div>
               )}
 
-              {loginTab === 'supabase' && supabaseReady ? (
-                <form onSubmit={handleSupabaseLogin} className="space-y-4">
-                  <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3 text-xs text-slate-300 leading-relaxed">
-                    {pendingFactorId
-                      ? 'OWNER MFA verification required. Enter the 6-digit code from your authenticator app.'
-                      : 'Sign in with your Supabase OWNER or appointed ADMIN account. TOTP MFA is enforced for OWNER when enrolled.'}
-                  </div>
-
-                  {!pendingFactorId ? (
-                    <>
-                      <div className="space-y-1.5">
-                        <label htmlFor="sb-admin-email" className="text-xs font-medium text-slate-300">
-                          Account Email
-                        </label>
-                        <input
-                          id="sb-admin-email"
-                          type="email"
-                          required
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="owner@yourcompany.com"
-                          className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <label htmlFor="sb-admin-password" className="text-xs font-medium text-slate-300">
-                          Password
-                        </label>
-                        <input
-                          id="sb-admin-password"
-                          type="password"
-                          required
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder="Enter your password"
-                          className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                        />
-                      </div>
-                    </>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <label htmlFor="sb-admin-mfa" className="text-xs font-medium text-slate-300">
-                        6-Digit Authenticator Code (MFA)
-                      </label>
-                      <div className="relative">
-                        <Smartphone className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                        <input
-                          id="sb-admin-mfa"
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={6}
-                          required
-                          value={mfaCode}
-                          onChange={(e) => setMfaCode(e.target.value)}
-                          placeholder="123456"
-                          className="w-full pl-10 pr-4 py-2.5 text-sm font-mono tracking-widest bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {errorMsg && (
-                    <div className="flex items-start gap-2 rounded-lg bg-red-950/50 border border-red-800/60 px-3 py-2.5 text-xs text-red-300">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-                      <span>{errorMsg}</span>
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer"
-                  >
-                    {submitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Verifying...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="w-4 h-4" />
-                        <span>{pendingFactorId ? 'Verify MFA & Enter' : 'Verify Account'}</span>
-                      </>
-                    )}
-                  </button>
-                </form>
-              ) : (
-                <form onSubmit={handlePasscodeSubmit} className="space-y-4">
-                  <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3 text-xs text-slate-300 leading-relaxed">
-                    {isPreviewBootstrap
-                      ? 'Development preview only: claim an initial in-memory OWNER passcode (disabled automatically in production or once Supabase/secrets are configured).'
-                      : !status?.hasAssignedOwner
-                      ? 'Enter your OWNER email and server passcode to establish initial OWNER access.'
-                      : 'Sign in using an authorized OWNER or appointed ADMIN email and the server passcode.'}
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label htmlFor="admin-email" className="text-xs font-medium text-slate-300">
-                      OWNER or Appointed ADMIN Email
-                    </label>
-                    <input
-                      id="admin-email"
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      autoComplete="username"
-                      placeholder="owner@yourcompany.com"
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label htmlFor="admin-passcode" className="text-xs font-medium text-slate-300">
-                      {isPreviewBootstrap ? 'Preview Passcode (min. 8 characters)' : 'Server Passcode'}
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                      <input
-                        id="admin-passcode"
-                        type="password"
-                        value={passcode}
-                        onChange={(e) => setPasscode(e.target.value)}
-                        autoComplete={isPreviewBootstrap ? 'new-password' : 'current-password'}
-                        placeholder="Enter passcode"
-                        className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  {isPreviewBootstrap && (
-                    <div className="space-y-1.5">
-                      <label htmlFor="admin-passcode-confirm" className="text-xs font-medium text-slate-300">
-                        Confirm Passcode
-                      </label>
-                      <div className="relative">
-                        <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                        <input
-                          id="admin-passcode-confirm"
-                          type="password"
-                          value={confirmPasscode}
-                          onChange={(e) => setConfirmPasscode(e.target.value)}
-                          autoComplete="new-password"
-                          placeholder="Re-enter passcode"
-                          className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {errorMsg && (
-                    <div className="flex items-start gap-2 rounded-lg bg-red-950/50 border border-red-800/60 px-3 py-2.5 text-xs text-red-300">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-                      <span>{errorMsg}</span>
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
-                  >
-                    {submitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Verifying...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="w-4 h-4" />
-                        <span>{isPreviewBootstrap ? 'Save Preview Passcode & Enter' : 'Unlock Console'}</span>
-                      </>
-                    )}
-                  </button>
-                </form>
+              {enrollSecret && (
+                <div className="rounded-lg bg-[#060B19] border border-slate-800 px-3 py-2 text-[11px] font-mono text-slate-300 break-all">
+                  Manual secret: {enrollSecret}
+                </div>
               )}
-            </>
+
+              <div className="space-y-1.5">
+                <label htmlFor="sb-enroll-code" className="text-xs font-medium text-slate-300">
+                  6-Digit Verification Code
+                </label>
+                <div className="relative">
+                  <Smartphone className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                  <input
+                    id="sb-enroll-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full pl-10 pr-4 py-2.5 text-sm font-mono tracking-widest bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                  />
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div className="flex items-start gap-2 rounded-lg bg-red-950/50 border border-red-800/60 px-3 py-2.5 text-xs text-red-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold text-white bg-teal-600 hover:bg-teal-500 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    <span>Verify MFA &amp; Enter Console</span>
+                  </>
+                )}
+              </button>
+            </form>
+          ) : step === 'mfa-verify' ? (
+            <form onSubmit={handleTotpSubmit} className="space-y-4">
+              <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3 text-xs text-slate-300 leading-relaxed">
+                OWNER AAL2 Verification Required: Enter the 6-digit code from your authenticator app
+                to unlock governance controls.
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="sb-admin-mfa" className="text-xs font-medium text-slate-300">
+                  6-Digit Authenticator Code
+                </label>
+                <div className="relative">
+                  <Smartphone className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                  <input
+                    id="sb-admin-mfa"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full pl-10 pr-4 py-2.5 text-sm font-mono tracking-widest bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                  />
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div className="flex items-start gap-2 rounded-lg bg-red-950/50 border border-red-800/60 px-3 py-2.5 text-xs text-red-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying MFA...</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    <span>Verify MFA &amp; Enter</span>
+                  </>
+                )}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleCredentialsSubmit} className="space-y-4">
+              <div className="rounded-lg bg-[#060B19] border border-slate-800 p-3 text-xs text-slate-300 leading-relaxed">
+                {supabaseReady
+                  ? 'Sign in with your Supabase OWNER or appointed ADMIN account. TOTP MFA (AAL2) is enforced automatically for OWNER without passcode bypasses.'
+                  : 'Connect VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to authenticate your Supabase OWNER or ADMIN account.'}
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="sb-admin-email" className="text-xs font-medium text-slate-300">
+                  OWNER or Appointed ADMIN Email
+                </label>
+                <input
+                  id="sb-admin-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  autoComplete="username"
+                  placeholder="owner@yourcompany.com"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="sb-admin-password" className="text-xs font-medium text-slate-300">
+                  Password
+                </label>
+                <input
+                  id="sb-admin-password"
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder="Enter your password"
+                  className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              {errorMsg && (
+                <div className="flex items-start gap-2 rounded-lg bg-red-950/50 border border-red-800/60 px-3 py-2.5 text-xs text-red-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting || !supabaseReady}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Authenticating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    <span>Verify Account &amp; Enter</span>
+                  </>
+                )}
+              </button>
+            </form>
           )}
         </div>
       </div>

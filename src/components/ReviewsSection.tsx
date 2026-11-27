@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Globe2, Languages, Star } from 'lucide-react';
+import { Star } from 'lucide-react';
 
 interface CustomerReview {
   id: string;
@@ -181,7 +181,6 @@ function RatingDisplay({ rating }: { rating: number }) {
 }
 
 export function ReviewsSection() {
-  const [globalEnglish, setGlobalEnglish] = useState(false);
   const [translatedIds, setTranslatedIds] = useState<Record<string, boolean>>({});
 
   const avgRating = (
@@ -189,12 +188,7 @@ export function ReviewsSection() {
   ).toFixed(1);
 
   const toggleCardLanguage = (id: string) => {
-    setTranslatedIds((prev) => ({ ...prev, [id]: !(prev[id] ?? globalEnglish) }));
-  };
-
-  const handleGlobalMode = (toEnglish: boolean) => {
-    setGlobalEnglish(toEnglish);
-    setTranslatedIds({});
+    setTranslatedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
   return (
@@ -217,48 +211,19 @@ export function ReviewsSection() {
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3 shrink-0">
-            <div className="inline-flex items-center gap-1 rounded-lg bg-[#0B1224] border border-slate-800 p-1">
-              <button
-                type="button"
-                onClick={() => handleGlobalMode(false)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                  !globalEnglish
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Globe2 className="w-3.5 h-3.5" />
-                <span>Original Mix</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleGlobalMode(true)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                  globalEnglish
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Languages className="w-3.5 h-3.5" />
-                <span>All English</span>
-              </button>
-            </div>
-
-            <div className="text-xs text-slate-400">
-              Avg rating{' '}
-              <span className="font-mono text-white font-semibold tabular-nums">
-                {avgRating} / 5
-              </span>{' '}
-              · Illustrative customer feedback
-            </div>
+          <div className="text-xs text-slate-400 shrink-0">
+            Avg rating{' '}
+            <span className="font-mono text-white font-semibold tabular-nums">
+              {avgRating} / 5
+            </span>{' '}
+            · Illustrative customer feedback
           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {CUSTOMER_REVIEWS.map((review) => {
             const isForeignLanguage = review.langCode !== 'en';
-            const showEnglish = isForeignLanguage ? (translatedIds[review.id] ?? globalEnglish) : true;
+            const showEnglish = isForeignLanguage ? Boolean(translatedIds[review.id]) : true;
             const isNativeRtl = Boolean(review.rtl) && !showEnglish;
             const headline = showEnglish ? review.englishHeadline : review.headline;
             const quote = showEnglish ? review.englishQuote : review.quote;

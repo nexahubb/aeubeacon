@@ -9,6 +9,7 @@ import {
   signInWithGoogleSupabase,
   signInWithSupabase,
   signUpWithSupabase,
+  submitPublicLead,
 } from '../lib/supabaseApi';
 import type { ManagedUser } from '../types/admin';
 import { TrustIndicators } from './TrustIndicators';
@@ -119,13 +120,9 @@ export function OnboardingModal({
     domain: string;
     plan: string;
   }) => {
-    fetch('/api/public/leads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        sourceSection,
-      }),
+    submitPublicLead({
+      ...payload,
+      sourceSection,
     }).catch(() => {
       // Non-blocking lead persistence
     });

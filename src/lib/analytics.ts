@@ -108,15 +108,30 @@ export function trackEvent(
     // Ignore storage quota or private-mode restrictions
   }
 
-  // Automatic server & Supabase analytics forwarding
-  fetch('/api/public/analytics', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    keepalive: true,
-    body: JSON.stringify(entry),
-  }).catch(() => {
-    // Non-blocking background telemetry
-  });
+  // Automatic Supabase Edge Function analytics forwarding (non-blocking)
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (supabaseUrl && supabaseKey) {
+    fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+      },
+      keepalive: true,
+      body: JSON.stringify({
+        action: 'analytics',
+        ...entry,
+      }),
+    }).catch(() => {
+      // Non-blocking background telemetry
+    });
+  }
 
   const win = window as unknown as { dataLayer?: Array<Record<string, unknown>> };
   if (Array.isArray(win.dataLayer)) {

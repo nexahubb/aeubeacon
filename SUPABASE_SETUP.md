@@ -1,55 +1,53 @@
 # AEOBeacon — Supabase Setup & Migration Guide
 
-This guide prepares your AEOBeacon workspace for live **Supabase** persistence, **Google OAuth**, **3-tier Role-Based Access Control (`OWNER`, `ADMIN`, `CUSTOMER`)**, **OWNER TOTP MFA**, and the **SSRF-hardened Edge Function**.
+Supabase is the single authoritative backend for **AEOBeacon**: PostgreSQL database, Row Level Security (`OWNER > ADMIN > CUSTOMER`), Google OAuth + Email Auth, mandatory `OWNER` TOTP MFA (`aal2`), Storage (`workspace-reports`), Realtime, and 3 hardened Edge Functions.
 
-> **Status Note:** All SQL migrations, client integrations, Edge Functions, and server adapters are implemented in the repository. No live Supabase project has been connected yet; follow the steps below when you are ready to go live.
+> **Status Note:** All SQL migrations, RLS policies, Edge Functions, and frontend bindings are ready in the repository. No live Supabase project has been connected or migrated yet; run the steps below against your Supabase project when ready to go live.
 
 ---
 
 ## 1. Create Project & Configure Authentication
 
-1. Create a new project in the [Supabase Dashboard](https://supabase.com/dashboard).
+1. Create a project in [Supabase Dashboard](https://supabase.com/dashboard).
 2. Navigate to **Authentication → Providers**:
-   - **Email**: Enabled (recommended: **Confirm email** enabled in production).
+   - **Email**: Enabled (enable **Confirm email** in production).
    - **Google** *(for "Sign up with Google" and "Continue with Google")*:
      1. Enable **Google** under Auth Providers.
-     2. In Google Cloud Console, create an OAuth 2.0 Web Client and add your Supabase callback URL:
+     2. In Google Cloud Console, create an OAuth 2.0 Web Client with authorized redirect URI:
         `https://<your-project-ref>.supabase.co/auth/v1/callback`
      3. Paste the **Client ID** and **Client Secret** into Supabase.
-     4. Under **Authentication → URL Configuration**, add your production domain (e.g., `https://app.yourdomain.com`) and `http://localhost:3000` to **Redirect URLs**.
-3. Navigate to **Authentication → Multi-Factor Authentication (MFA)**:
-   - Enable **TOTP (App Authenticator)** so the platform `OWNER` can enroll MFA.
+3. Under **Authentication → URL Configuration**, add `https://<your-app>.vercel.app` (and `http://localhost:3000` for local testing) to **Site URL** and **Redirect URLs**.
+4. Under **Authentication → Multi-Factor Authentication (MFA)**, enable **TOTP (App Authenticator)**.
 
 ---
 
 ## 2. Run the Authoritative Database Migration
 
-Open **SQL Editor → New Query** in Supabase, paste the entire contents of:
+Open **SQL Editor → New Query** in Supabase and execute the entire contents of:
 
 ```text
 supabase/migrations/0001_initial_schema.sql
 ```
 
-Run the query once. It is **idempotent** (`CREATE IF NOT EXISTS`, `CREATE OR REPLACE`) and configures:
-- **`public.profiles`**: Account role (`OWNER`, `ADMIN`, `CUSTOMER`), immutable `is_owner` flag, and account `status` (`active` / `suspended`).
-  - Partial unique index `idx_profiles_single_owner` guarantees **at most one `OWNER`** in the entire database.
-  - Trigger `trg_protect_profile_security_columns` blocks non-`OWNER` users from changing their own `role`, `is_owner`, or `status`.
-- **`public.customers` & `public.workspaces`**:
-  - Trigger `trg_protect_workspace_billing_columns` ensures `CUSTOMER` accounts always start on **Starter** (`5` prompts/wk, `15` pages, `2` LLMs) and prevents customers from altering `plan`, `status`, or quota limits.
-  - Trigger `trg_enforce_prompt_quota` blocks inserting tracked prompts past `prompts_per_week_limit`.
-- **`public.admin_assignments`**: Authoritative table mapping appointed `ADMIN` users.
-- **`public.public_site_settings` vs `public.private_platform_settings`**:
-  - Public UI pricing & announcement text sit in `public_site_settings` (readable anonymously, **zero emails or secrets**).
-  - Security flags such as `require_owner_mfa` sit in `private_platform_settings` (locked to `OWNER` / `service_role` only).
-- **`public.revoked_sessions`**: Tracks invalidated session `jti` identifiers across server restarts.
-- **Role-management RPC**: `public.owner_set_user_role(target_user_id, new_role)` ensures only the `OWNER` (with `aal2` MFA when required) can appoint or remove `ADMIN`s, and forbids modifying/demoting `OWNER`.
+This idempotent migration provisions and locks down:
+- **`public.profiles`**: 3-tier roles (`OWNER`, `ADMIN`, `CUSTOMER`), immutable `is_owner`, `last_active_at`, `acquisition_source`, partial unique index `uidx_single_owner_profile` guaranteeing at most one `OWNER`, and trigger `trg_protect_profile_security` blocking non-`OWNER` edits to `role`, `is_owner`, `mfa_enforced`, or `email`.
+- **`public.customers` & `public.workspaces`**: Trigger `trg_protect_workspace_billing` locks self-created workspaces to Starter (`5` prompts/wk, `15` pages, `2` LLMs) and blocks customer/admin changes to `plan`, `status`, quotas, or `billing_permissions`.
+- **`public.subscription_events` & `public.marketing_campaigns`**: Historical subscription lifecycle ledger (`registered`, `trial_started`, `trial_converted`, `upgraded`, `downgraded`, `renewed`, `renewal_failed`, `canceled`, `suspended`, `reactivated`) and marketing spend tracking — strictly locked via RLS to `public.is_owner()` for the OWNER Business Intelligence dashboard.
+- **`public.public_site_settings` vs `public.private_platform_settings`**: Public pricing/banners contain zero emails or secrets; security settings remain `OWNER`-only.
+- **`public.revoked_sessions`**: Explicit server-side revocation registry checked by `admin-console`.
+- **`public.leads` & `public.analytics_events`**: Direct `INSERT`/`UPDATE`/`DELETE` revoked from `anon` and `authenticated`; ingestion flows strictly through the rate-limited `public-ingest` Edge Function.
+- **`storage.buckets` (`workspace-reports`)**: Private bucket isolated per user via `auth.uid()::text = (storage.foldername(name))[1]`.
+- **Hardened `SECURITY DEFINER` & Helper Functions**:
+  - `public.is_service_role()` checks `request.jwt.claims->>'role' = 'service_role'` (never `current_user`).
+  - `public.owner_mfa_satisfied()` requires `aal2` on `OWNER` sessions whenever MFA is required or enrolled.
+  - `public.owner_set_user_role(UUID, public.account_role)` strictly restricted to `authenticated, service_role` with internal `is_owner()` verification.
 
 ---
 
-## 3. Appoint the Single Platform OWNER
+## 3. Appoint the Single Platform OWNER & Enroll Mandatory MFA
 
-1. Register your owner account via the **Start Free Account** / **Google** sign-in flow on your live app (or create the user in **Authentication → Users**).
-2. In **SQL Editor**, run **once** (replacing the email with your owner email):
+1. Register your owner account on the deployed site (via **Start Free Account** or **Google**).
+2. In **SQL Editor**, run **once** (replace with your owner email):
 
 ```sql
 UPDATE public.profiles
@@ -63,44 +61,57 @@ WHERE email = 'your-owner-email@yourdomain.com'
 ON CONFLICT (profile_id) DO UPDATE SET assigned_role = 'OWNER', is_active = true;
 ```
 
-3. Sign into the Admin Console using the **Supabase + MFA** tab, open **Roles, Admins & MFA**, and click **Enroll TOTP MFA** to bind an authenticator app to your `OWNER` account.
-4. Once `OWNER` is active, you can appoint or remove `ADMIN`s directly from the console UI (**Workspaces & Users** or **Roles, Admins & MFA** tabs)—never manually edit roles in SQL unless recovering access.
+3. Open **Owner & Admin Sign-In** in the app footer and sign in with your `OWNER` email and password.
+4. Because `require_owner_mfa` is enabled by default, the sign-in modal immediately prompts mandatory **TOTP QR enrollment** (`aal2`). Scan with an authenticator app and enter the 6-digit verification code.
+5. Appoint or remove `ADMIN`s directly from the console UI (**Roles, Admins & MFA** tab).
 
 ---
 
-## 4. Deploy & Configure the Edge Function (`run-aeo-audit`)
+## 4. Deploy Secrets & Edge Functions
 
-The live crawler Edge Function is located at:
-
-```text
-supabase/functions/run-aeo-audit/index.ts
-```
-
-1. Set the Edge Function secrets in Supabase CLI:
+Set Edge Function secrets once via the Supabase CLI (never commit secrets or expose them in `VITE_*` frontend variables):
 
 ```bash
 supabase secrets set \
   SUPABASE_URL="https://<your-project-ref>.supabase.co" \
+  SUPABASE_ANON_KEY="<your-supabase-publishable-key>" \
   SUPABASE_SECRET_KEY="<your-supabase-secret-key>" \
-  ALLOWED_ORIGINS="https://app.yourdomain.com,http://localhost:3000"
+  ALLOWED_ORIGIN="https://<your-app>.vercel.app,http://localhost:3000" \
+  GEMINI_API_KEY="<optional-gemini-api-key>"
 ```
 
-2. Deploy the function:
+Deploy all three Edge Functions:
 
 ```bash
-supabase functions deploy run-aeo-audit
+supabase functions deploy admin-console --no-verify-jwt
+supabase functions deploy public-ingest --no-verify-jwt
+supabase functions deploy run-aeo-audit --no-verify-jwt
 ```
 
-The function enforces user JWT authentication, verifies workspace ownership (`workspaces.owner_id = user.id`), enforces monthly quota & 30-second cooldown, resolves DNS records to block loopback/private/link-local/metadata IPs (IPv4 & IPv6), disables redirects (`redirect: 'manual'`), and caps fetched HTML bodies at 256 KB.
+*(Each Edge Function verifies JWTs/permissions internally via `userClient.auth.getUser()`, RBAC, MFA assurance checks, and rate limiters.)*
 
 ---
 
-## 5. Verify Cross-Customer Isolation (RLS Check)
+## 5. Exact Environment Variable Summary
 
-After creating two test customer accounts (**Customer A** and **Customer B**), confirm isolation in **SQL Editor**:
+### Vercel Frontend (Public Client Keys Only)
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_PUBLISHABLE_KEY`
+
+### Supabase Edge Functions (`supabase secrets set`)
+- `SUPABASE_URL`
+- `SUPABASE_ANON_KEY`
+- `SUPABASE_SECRET_KEY`
+- `ALLOWED_ORIGIN`
+- `GEMINI_API_KEY` *(optional)*
+
+---
+
+## 6. Live Cross-Customer Isolation SQL Verification
+
+After provisioning two test customers (`Customer A` and `Customer B`) in Supabase, verify RLS & trigger enforcement in **SQL Editor**:
 
 ```sql
--- Simulate Customer A JWT
 SELECT set_config('request.jwt.claims', json_build_object(
   'sub', '<customer-a-uuid>',
   'role', 'authenticated',
@@ -108,13 +119,15 @@ SELECT set_config('request.jwt.claims', json_build_object(
 )::text, true);
 SET LOCAL ROLE authenticated;
 
--- Should return 0 rows belonging to Customer B:
+-- Expect 0 rows from Customer B:
 SELECT * FROM public.workspaces WHERE owner_id = '<customer-b-uuid>';
 
--- Should fail with trigger exception (self-upgrade blocked):
-UPDATE public.workspaces SET plan = 'enterprise' WHERE owner_id = '<customer-a-uuid>';
+-- Expect 0 rows (OWNER-only BI tables blocked):
+SELECT * FROM public.subscription_events;
+SELECT * FROM public.marketing_campaigns;
 
--- Should fail with trigger exception (self-promotion blocked):
+-- Expect trigger exceptions (self-upgrade & self-promotion blocked):
+UPDATE public.workspaces SET plan = 'enterprise' WHERE owner_id = '<customer-a-uuid>';
 UPDATE public.profiles SET role = 'OWNER' WHERE id = '<customer-a-uuid>';
 
 RESET ROLE;

@@ -1,5 +1,5 @@
 import { getSupabaseClient } from './supabaseClient';
-import type { AccountRole, AdminSessionUser, PlanTier } from '../types/admin';
+import type { AccountRole, AdminSessionUser, PlanTier, SiteConfig } from '../types/admin';
 
 export interface UserProfile {
   id: string;
@@ -229,19 +229,141 @@ export async function getVerifiedTotpFactorId(): Promise<string | null> {
   return verified?.id ?? null;
 }
 
-export async function exchangeSupabaseTokenForConsoleSession(
-  accessToken: string
-): Promise<{ user?: AdminSessionUser; code?: string; error?: string }> {
-  const res = await fetch('/api/admin/supabase-login', {
+export async function fetchPublicSiteConfig(): Promise<SiteConfig | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('public_site_settings')
+    .select('*')
+    .eq('id', 1)
+    .maybeSingle();
+
+  if (error || !data) return null;
+  return {
+    announcementText: data.announcement_text ?? '',
+    announcementEnabled: Boolean(data.announcement_enabled),
+    starterPromptsPerWeek: Number(data.starter_prompts_per_week ?? 5),
+    starterAuditPages: Number(data.starter_audit_pages ?? 15),
+    starterLlmsCount: Number(data.starter_llms_count ?? 2),
+    growthAnnualPrice: Number(data.growth_annual_price ?? 38),
+    agencyAnnualPrice: Number(data.agency_annual_price ?? 118),
+  };
+}
+
+export async function submitPublicLead(payload: {
+  type: 'audit' | 'register';
+  name?: string;
+  email?: string;
+  domain: string;
+  plan: string;
+  sourceSection: string;
+}): Promise<void> {
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (!supabaseUrl || !supabaseKey) return;
+
+  await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
     method: 'POST',
-    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
+      apikey: supabaseKey,
+      Authorization: `Bearer ${supabaseKey}`,
     },
-    body: JSON.stringify({ accessToken }),
+    body: JSON.stringify({
+      action: 'lead',
+      ...payload,
+    }),
   });
-  return (await res.json()) as { user?: AdminSessionUser; code?: string; error?: string };
+}
+
+export async function getMfaAssuranceInfo(): Promise<{
+  currentLevel: string | null;
+  nextLevel: string | null;
+  verifiedTotpFactorId: string | null;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { currentLevel: null, nextLevel: null, verifiedTotpFactorId: null };
+  }
+  const [{ data: aalData }, { data: factorsData }] = await Promise.all([
+    client.auth.mfa.getAuthenticatorAssuranceLevel(),
+    client.auth.mfa.listFactors(),
+  ]);
+  const verifiedFactor = factorsData?.totp?.find((f) => f.status === 'verified');
+  return {
+    currentLevel: aalData?.currentLevel ?? null,
+    nextLevel: aalData?.nextLevel ?? null,
+    verifiedTotpFactorId: verifiedFactor?.id ?? null,
+  };
+}
+
+export async function callAdminConsole<T = Record<string, unknown>>(
+  action: string,
+  payload: Record<string, unknown> = {}
+): Promise<{ data?: T; error?: string; code?: string; status: number }> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { status: 503, error: 'Supabase is not configured in this environment.' };
+  }
+  const { data: sessionData } = await client.auth.getSession();
+  const accessToken = sessionData.session?.access_token;
+  if (!accessToken) {
+    return { status: 401, error: 'Authentication required.' };
+  }
+
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
+  const res = await fetch(`${supabaseUrl}/functions/v1/admin-console`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: supabaseKey,
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ action, ...payload }),
+  });
+
+  const json = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok) {
+    return {
+      status: res.status,
+      error: json.error || 'Console request denied.',
+      code: json.code,
+    };
+  }
+  return { status: res.status, data: json };
+}
+
+export async function verifyAdminConsoleSession(): Promise<{
+  user?: AdminSessionUser;
+  code?: string;
+  error?: string;
+  status: number;
+}> {
+  const res = await callAdminConsole<{ user?: AdminSessionUser }>('verify-session');
+  return {
+    user: res.data?.user,
+    code: res.code,
+    error: res.error,
+    status: res.status,
+  };
+}
+
+export async function revokeAndSignOutAdmin(): Promise<void> {
+  await callAdminConsole('revoke-session').catch(() => {});
+  await signOutSupabase();
 }
 
 export function subscribeToAdminRealtime(onChange: () => void): () => void {

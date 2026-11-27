@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   is_owner BOOLEAN NOT NULL DEFAULT FALSE,
   status public.account_status NOT NULL DEFAULT 'active',
   mfa_enforced BOOLEAN NOT NULL DEFAULT FALSE,
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  acquisition_source TEXT NOT NULL DEFAULT 'Direct Visitor',
+  acquisition_campaign TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT chk_owner_role_consistency CHECK (
@@ -73,6 +76,9 @@ CREATE TABLE IF NOT EXISTS public.customers (
   account_status public.account_status NOT NULL DEFAULT 'active',
   subscription_plan public.plan_tier NOT NULL DEFAULT 'starter',
   subscription_status public.subscription_status NOT NULL DEFAULT 'active',
+  monthly_price_cents INTEGER NOT NULL DEFAULT 0 CHECK (monthly_price_cents >= 0),
+  trial_ends_at TIMESTAMPTZ,
+  canceled_at TIMESTAMPTZ,
   prompts_per_week_limit INTEGER NOT NULL DEFAULT 5 CHECK (prompts_per_week_limit BETWEEN 1 AND 100000),
   audit_pages_limit INTEGER NOT NULL DEFAULT 15 CHECK (audit_pages_limit BETWEEN 1 AND 100000),
   llms_count INTEGER NOT NULL DEFAULT 2 CHECK (llms_count BETWEEN 1 AND 8),
@@ -301,6 +307,55 @@ CREATE TABLE IF NOT EXISTS public.revoked_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_revoked_sessions_exp ON public.revoked_sessions(expires_at);
 
+-- 3q. Historical Subscription & Lifecycle Events (OWNER-only Business Intelligence source of truth)
+CREATE TABLE IF NOT EXISTS public.subscription_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  profile_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  workspace_id UUID REFERENCES public.workspaces(id) ON DELETE SET NULL,
+  event_type TEXT NOT NULL CHECK (
+    event_type IN (
+      'registered',
+      'trial_started',
+      'trial_converted',
+      'activated',
+      'upgraded',
+      'downgraded',
+      'renewed',
+      'renewal_failed',
+      'canceled',
+      'suspended',
+      'reactivated'
+    )
+  ),
+  previous_plan public.plan_tier,
+  new_plan public.plan_tier NOT NULL DEFAULT 'starter',
+  mrr_cents INTEGER NOT NULL DEFAULT 0 CHECK (mrr_cents >= 0),
+  mrr_delta_cents INTEGER NOT NULL DEFAULT 0,
+  cancellation_reason TEXT,
+  acquisition_channel TEXT NOT NULL DEFAULT 'Direct Visitor',
+  campaign_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sub_events_created_at ON public.subscription_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sub_events_type_created ON public.subscription_events(event_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sub_events_profile ON public.subscription_events(profile_id);
+
+-- 3r. Marketing Channel Spend & Campaigns (OWNER-only CAC & ROI ledger)
+CREATE TABLE IF NOT EXISTS public.marketing_campaigns (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  channel TEXT NOT NULL CHECK (char_length(channel) BETWEEN 1 AND 80),
+  campaign_name TEXT NOT NULL CHECK (char_length(campaign_name) BETWEEN 1 AND 120),
+  spend_cents INTEGER NOT NULL DEFAULT 0 CHECK (spend_cents >= 0),
+  period_start DATE NOT NULL,
+  period_end DATE NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_campaign_dates CHECK (period_end >= period_start)
+);
+
+CREATE INDEX IF NOT EXISTS idx_marketing_campaigns_dates ON public.marketing_campaigns(period_start, period_end);
+
 -- 4. Security Helper Functions & Triggers
 
 CREATE OR REPLACE FUNCTION public.set_updated_at()
@@ -348,16 +403,27 @@ CREATE TRIGGER trg_private_platform_settings_updated_at
   BEFORE UPDATE ON public.private_platform_settings
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
+-- NEVER check current_user here: inside SECURITY DEFINER functions (owned by postgres),
+-- current_user becomes 'postgres' and would mistake ordinary users for privileged roles.
+-- session_user remains the connection role ('authenticator' for API traffic) and request.jwt.claims
+-- holds the verified JWT role.
 CREATE OR REPLACE FUNCTION public.is_service_role()
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
+SET search_path = public, auth
 AS $$
-  SELECT COALESCE(auth.role(), '') = 'service_role'
-      OR current_user IN ('postgres', 'supabase_admin');
+  SELECT COALESCE(
+    NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->>'role',
+    ''
+  ) = 'service_role'
+  OR (
+    NULLIF(current_setting('request.jwt.claims', true), '') IS NULL
+    AND session_user IN ('postgres', 'supabase_admin')
+  );
 $$;
 
--- Enforce MFA aal2 for OWNER whenever a verified MFA factor is enrolled on auth.mfa_factors
+-- Enforce MFA aal2 for OWNER whenever require_owner_mfa is enabled (default) OR a verified MFA factor exists.
 CREATE OR REPLACE FUNCTION public.owner_mfa_satisfied()
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -365,11 +431,23 @@ STABLE
 SECURITY DEFINER
 SET search_path = public, auth
 AS $$
-  SELECT NOT EXISTS (
-    SELECT 1 FROM auth.mfa_factors f
-    WHERE f.user_id = auth.uid() AND f.status = 'verified'
-  )
-  OR COALESCE(auth.jwt()->>'aal', 'aal1') = 'aal2';
+  SELECT auth.uid() IS NOT NULL
+    AND (
+      (
+        EXISTS (
+          SELECT 1 FROM auth.mfa_factors f
+          WHERE f.user_id = auth.uid() AND f.status = 'verified'
+        )
+        AND COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->>'aal', 'aal1') = 'aal2'
+      )
+      OR (
+        COALESCE((SELECT s.require_owner_mfa FROM public.private_platform_settings s WHERE s.id = 1), TRUE) = FALSE
+        AND NOT EXISTS (
+          SELECT 1 FROM auth.mfa_factors f
+          WHERE f.user_id = auth.uid() AND f.status = 'verified'
+        )
+      )
+    );
 $$;
 
 CREATE OR REPLACE FUNCTION public.is_owner()
@@ -379,14 +457,15 @@ STABLE
 SECURITY DEFINER
 SET search_path = public, auth
 AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM public.profiles p
-    WHERE p.id = auth.uid()
-      AND p.role = 'OWNER'
-      AND p.is_owner = TRUE
-      AND p.status = 'active'
-  )
-  AND public.owner_mfa_satisfied();
+  SELECT auth.uid() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.profiles p
+      WHERE p.id = auth.uid()
+        AND p.role = 'OWNER'
+        AND p.is_owner = TRUE
+        AND p.status = 'active'
+    )
+    AND public.owner_mfa_satisfied();
 $$;
 
 CREATE OR REPLACE FUNCTION public.is_admin()
@@ -396,13 +475,17 @@ STABLE
 SECURITY DEFINER
 SET search_path = public, auth
 AS $$
-  SELECT public.is_owner() OR EXISTS (
-    SELECT 1 FROM public.profiles p
-    WHERE p.id = auth.uid()
-      AND p.role = 'ADMIN'
-      AND p.is_owner = FALSE
-      AND p.status = 'active'
-  );
+  SELECT auth.uid() IS NOT NULL
+    AND (
+      public.is_owner()
+      OR EXISTS (
+        SELECT 1 FROM public.profiles p
+        WHERE p.id = auth.uid()
+          AND p.role = 'ADMIN'
+          AND p.is_owner = FALSE
+          AND p.status = 'active'
+      )
+    );
 $$;
 
 -- Trigger: Protect profile roles, ownership immutability, and prevent self-promotion or OWNER removal
@@ -425,6 +508,11 @@ BEGIN
 
   -- TG_OP = 'UPDATE'
   IF NOT public.is_service_role() THEN
+    -- Block non-service callers from altering account email directly in profiles
+    IF NEW.email IS DISTINCT FROM OLD.email THEN
+      RAISE EXCEPTION 'Profile email is managed strictly by Supabase Auth.';
+    END IF;
+
     -- Nobody (not even ADMIN) may touch OWNER record except OWNER themselves (and never demote OWNER)
     IF OLD.role = 'OWNER' OR OLD.is_owner = TRUE THEN
       IF NOT public.is_owner() THEN
@@ -437,8 +525,10 @@ BEGIN
 
     -- Non-OWNER callers cannot change role, is_owner, status, or mfa_enforced
     IF NOT public.is_owner() THEN
-      IF NEW.role IS DISTINCT FROM OLD.role OR NEW.is_owner IS DISTINCT FROM OLD.is_owner THEN
-        RAISE EXCEPTION 'Only the platform OWNER can assign or revoke role privileges.';
+      IF NEW.role IS DISTINCT FROM OLD.role
+         OR NEW.is_owner IS DISTINCT FROM OLD.is_owner
+         OR NEW.mfa_enforced IS DISTINCT FROM OLD.mfa_enforced THEN
+        RAISE EXCEPTION 'Only the platform OWNER can assign or revoke role and MFA privileges.';
       END IF;
       IF NOT public.is_admin() AND NEW.status IS DISTINCT FROM OLD.status THEN
         RAISE EXCEPTION 'Customers cannot change their own account status.';
@@ -622,6 +712,15 @@ BEGIN
 END;
 $$;
 
+-- Restrict direct RPC execution and lock down SECURITY DEFINER trigger functions
+REVOKE ALL ON FUNCTION public.protect_profile_security_columns() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.protect_workspace_billing_columns() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.enforce_prompt_quota() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.owner_mfa_satisfied() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.owner_mfa_satisfied() TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.owner_set_user_role(UUID, public.account_role) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.owner_set_user_role(UUID, public.account_role) TO authenticated, service_role;
+
 -- Automatically create CUSTOMER profile, customer billing row, and Starter workspace on signup
 -- Note: NEVER auto-promotes to admin/owner from public site settings; only if NO OWNER exists yet
 -- and an explicit migration/owner bootstrap is configured.
@@ -648,9 +747,9 @@ BEGIN
 
   INSERT INTO public.customers (
     profile_id, billing_email, account_status, subscription_plan, subscription_status,
-    prompts_per_week_limit, audit_pages_limit, llms_count
+    monthly_price_cents, prompts_per_week_limit, audit_pages_limit, llms_count
   ) VALUES (
-    NEW.id, LOWER(NEW.email), 'active', 'starter', 'active', 5, 15, 2
+    NEW.id, LOWER(NEW.email), 'active', 'starter', 'active', 0, 5, 15, 2
   )
   ON CONFLICT (profile_id) DO NOTHING;
 
@@ -661,6 +760,13 @@ BEGIN
     NEW.id, v_company, v_domain, 'starter', 'active', 5, 15, 2
   );
 
+  INSERT INTO public.subscription_events (
+    profile_id, event_type, new_plan, mrr_cents, mrr_delta_cents, acquisition_channel
+  ) VALUES (
+    NEW.id, 'registered', 'starter', 0, 0,
+    COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'acquisition_source'), ''), 'Direct Visitor')
+  );
+
   RETURN NEW;
 END;
 $$;
@@ -669,6 +775,8 @@ DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+REVOKE ALL ON FUNCTION public.handle_new_user() FROM PUBLIC, anon, authenticated;
 
 -- 5. Enable Row Level Security (RLS) on Every Table
 
@@ -688,6 +796,8 @@ ALTER TABLE public.public_site_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.private_platform_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.revoked_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.subscription_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.marketing_campaigns ENABLE ROW LEVEL SECURITY;
 
 -- Profiles RLS
 DROP POLICY IF EXISTS "Profiles read own or admin" ON public.profiles;
@@ -833,12 +943,9 @@ CREATE POLICY "Workspace owner or admin manages tasks"
     OR EXISTS (SELECT 1 FROM public.workspaces w WHERE w.id = workspace_id AND w.owner_id = auth.uid() AND w.status = 'active')
   );
 
--- Leads & Analytics (Public INSERT restricted to backend API or constrained payload; Admin/Owner SELECT only)
+-- Leads & Analytics (Ingested exclusively through rate-limited public-ingest Edge Function via service_role;
+-- Admin/Owner read-only SELECT; Owner-only DELETE)
 DROP POLICY IF EXISTS "Public can submit bounded leads" ON public.leads;
-CREATE POLICY "Public can submit bounded leads"
-  ON public.leads FOR INSERT
-  WITH CHECK (char_length(domain) BETWEEN 3 AND 160);
-
 DROP POLICY IF EXISTS "Only admins read leads" ON public.leads;
 CREATE POLICY "Only admins read leads"
   ON public.leads FOR SELECT
@@ -850,10 +957,6 @@ CREATE POLICY "Only owner deletes leads"
   USING (public.is_owner());
 
 DROP POLICY IF EXISTS "Public can record bounded analytics" ON public.analytics_events;
-CREATE POLICY "Public can record bounded analytics"
-  ON public.analytics_events FOR INSERT
-  WITH CHECK (char_length(event_name) BETWEEN 1 AND 64);
-
 DROP POLICY IF EXISTS "Only admins read analytics" ON public.analytics_events;
 CREATE POLICY "Only admins read analytics"
   ON public.analytics_events FOR SELECT
@@ -863,6 +966,9 @@ DROP POLICY IF EXISTS "Only owner deletes analytics" ON public.analytics_events;
 CREATE POLICY "Only owner deletes analytics"
   ON public.analytics_events FOR DELETE
   USING (public.is_owner());
+
+REVOKE INSERT, UPDATE, DELETE ON public.leads FROM anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.analytics_events FROM anon, authenticated;
 
 -- Public Site Settings (Non-sensitive UI banner & public pricing only)
 DROP POLICY IF EXISTS "Public reads non-sensitive site settings" ON public.public_site_settings;
@@ -900,6 +1006,24 @@ CREATE POLICY "Only owner manages revoked sessions"
   ON public.revoked_sessions FOR ALL
   USING (public.is_owner())
   WITH CHECK (public.is_owner());
+
+-- Business Intelligence Tables (Strictly OWNER only — blocked from CUSTOMER and ADMIN)
+DROP POLICY IF EXISTS "Only owner reads or writes subscription events" ON public.subscription_events;
+CREATE POLICY "Only owner reads or writes subscription events"
+  ON public.subscription_events FOR ALL
+  USING (public.is_owner())
+  WITH CHECK (public.is_owner());
+
+DROP POLICY IF EXISTS "Only owner manages marketing campaigns" ON public.marketing_campaigns;
+CREATE POLICY "Only owner manages marketing campaigns"
+  ON public.marketing_campaigns FOR ALL
+  USING (public.is_owner())
+  WITH CHECK (public.is_owner());
+
+REVOKE ALL ON public.subscription_events FROM anon, authenticated;
+REVOKE ALL ON public.marketing_campaigns FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.subscription_events TO authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.marketing_campaigns TO authenticated, service_role;
 
 -- 6. Storage Bucket for Exported Workspace Reports (Private per-user folder isolation)
 INSERT INTO storage.buckets (id, name, public)

@@ -18,17 +18,19 @@ import {
   Download,
   RefreshCw,
   Database,
-  Lock,
   UserCheck,
   UserMinus,
   Smartphone,
+  TrendingUp,
 } from 'lucide-react';
 import {
+  callAdminConsole,
   enrollOwnerTotpMfa,
   subscribeToAdminRealtime,
   verifyOwnerTotpChallenge,
 } from '../lib/supabaseApi';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
+import { OwnerBiSection } from './OwnerBiSection';
 import type {
   AdminOverviewData,
   AdminSessionUser,
@@ -46,7 +48,7 @@ interface AdminDashboardProps {
   onSessionUpdated: (user: AdminSessionUser) => void;
 }
 
-type AdminTab = 'users' | 'analytics' | 'config' | 'access' | 'leads' | 'audit';
+type AdminTab = 'users' | 'bi' | 'analytics' | 'config' | 'access' | 'leads' | 'audit';
 
 function formatEventPlainEnglish(eventName: string, label: string): string {
   switch (eventName) {
@@ -121,8 +123,6 @@ export function AdminDashboard({
   // Role & OWNER access management
   const [appointEmailInput, setAppointEmailInput] = useState('');
   const [appointSubmitting, setAppointSubmitting] = useState(false);
-  const [ownerEmailInput, setOwnerEmailInput] = useState('');
-  const [updatingOwnerEmail, setUpdatingOwnerEmail] = useState(false);
   const [updatingMfaSetting, setUpdatingMfaSetting] = useState(false);
 
   // Supabase TOTP MFA Enrollment UI state
@@ -131,12 +131,6 @@ export function AdminDashboard({
   const [mfaSecret, setMfaSecret] = useState<string | null>(null);
   const [mfaCodeInput, setMfaCodeInput] = useState('');
   const [enrollingMfa, setEnrollingMfa] = useState(false);
-
-  // Sensitive-action reauthentication modal
-  const [reauthOpen, setReauthOpen] = useState(false);
-  const [reauthPasscode, setReauthPasscode] = useState('');
-  const [reauthSubmitting, setReauthSubmitting] = useState(false);
-  const [reauthError, setReauthError] = useState('');
 
   const activeSession = data?.currentUser ?? sessionUser;
   const isOwner = activeSession.isOwner || activeSession.role === 'OWNER';
@@ -168,30 +162,33 @@ export function AdminDashboard({
     [onSessionUpdated]
   );
 
+  const handleConsoleError = useCallback(
+    (status: number, error?: string, code?: string, fallback = 'Request failed.') => {
+      if (status === 401 || code === 'MFA_REQUIRED' || code === 'MFA_ENROLLMENT_REQUIRED') {
+        onLockSession();
+        return;
+      }
+      setErrorMsg(error || fallback);
+    },
+    [onLockSession]
+  );
+
   const fetchOverview = useCallback(async () => {
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/overview', {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      });
-      if (res.status === 401) {
-        onLockSession();
+      const res = await callAdminConsole<AdminOverviewData>('overview');
+      if (!res.data) {
+        handleConsoleError(res.status, res.error, res.code, 'Failed to load console overview.');
         return;
       }
-      const json = (await res.json()) as AdminOverviewData & { error?: string };
-      if (!res.ok) {
-        setErrorMsg(json.error || 'Failed to load console overview.');
-        return;
-      }
-      hydrateOverview(json);
+      hydrateOverview(res.data);
     } catch {
-      setErrorMsg('Unable to communicate with console server.');
+      setErrorMsg('Unable to communicate with Supabase Edge console.');
     } finally {
       setLoading(false);
     }
-  }, [hydrateOverview, onLockSession]);
+  }, [handleConsoleError, hydrateOverview]);
 
   useEffect(() => {
     void fetchOverview();
@@ -205,65 +202,13 @@ export function AdminDashboard({
     return unsubscribe;
   }, [data?.supabaseConnected, fetchOverview]);
 
-  const handleApiJsonError = (status: number, json: { error?: string; code?: string }, fallback: string) => {
-    if (status === 401) {
-      onLockSession();
-      return true;
-    }
-    if (json.code === 'REAUTH_REQUIRED') {
-      setReauthError('');
-      setReauthPasscode('');
-      setReauthOpen(true);
-      setErrorMsg('Re-verification required before performing sensitive OWNER changes.');
-      return true;
-    }
-    setErrorMsg(json.error || fallback);
-    return false;
-  };
-
-  const handleConfirmReauth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setReauthError('');
-    setReauthSubmitting(true);
-    try {
-      const res = await fetch('/api/admin/reauth', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ passcode: reauthPasscode }),
-      });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok) {
-        setReauthError(json.error || 'Passcode verification failed.');
-        return;
-      }
-      setReauthOpen(false);
-      setReauthPasscode('');
-      setErrorMsg('');
-      await fetchOverview();
-      showNotice('Identity re-verified for 10 minutes. You can now submit your action.');
-    } catch {
-      setReauthError('Network error during verification.');
-    } finally {
-      setReauthSubmitting(false);
-    }
-  };
-
   const handleClearAnalytics = async () => {
     if (!isOwner) return;
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/analytics/clear', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      });
-      const json = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-      if (!res.ok) {
-        handleApiJsonError(res.status, json, 'Could not reset analytics counter.');
+      const res = await callAdminConsole('clear-analytics');
+      if (res.error) {
+        handleConsoleError(res.status, res.error, res.code, 'Could not reset analytics counter.');
         return;
       }
       await fetchOverview();
@@ -332,22 +277,16 @@ export function AdminDashboard({
     setSavingUserId(userId);
     setErrorMsg('');
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(draft),
+      const res = await callAdminConsole<{ user?: ManagedUser }>('update-user', {
+        id: userId,
+        ...draft,
       });
-      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
-      if (!res.ok || !json.user) {
-        handleApiJsonError(res.status, json, 'Failed to save workspace changes.');
+      if (!res.data?.user) {
+        handleConsoleError(res.status, res.error, res.code, 'Failed to save workspace changes.');
         return;
       }
       await fetchOverview();
-      showNotice(`Updated ${json.user.email} (${json.user.plan}, ${json.user.status}).`);
+      showNotice(`Updated ${res.data.user.email} (${res.data.user.plan}, ${res.data.user.status}).`);
     } catch {
       setErrorMsg('Network error saving workspace updates.');
     } finally {
@@ -359,14 +298,9 @@ export function AdminDashboard({
     if (!isOwner || user.isOwner) return;
     setErrorMsg('');
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      });
-      const json = (await res.json()) as { error?: string; code?: string };
-      if (!res.ok) {
-        handleApiJsonError(res.status, json, 'Unable to remove workspace.');
+      const res = await callAdminConsole('delete-user', { id: user.id });
+      if (res.error) {
+        handleConsoleError(res.status, res.error, res.code, 'Unable to remove workspace.');
         return;
       }
       await fetchOverview();
@@ -382,24 +316,15 @@ export function AdminDashboard({
     setErrorMsg('');
     setCreatingUser(true);
     try {
-      const res = await fetch('/api/admin/users', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({
-          name: newName,
-          email: newEmail,
-          company: newCompany,
-          domain: newDomain,
-          plan: newPlan,
-        }),
+      const res = await callAdminConsole<{ user?: ManagedUser }>('create-customer', {
+        name: newName,
+        email: newEmail,
+        company: newCompany,
+        domain: newDomain,
+        plan: newPlan,
       });
-      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
-      if (!res.ok || !json.user) {
-        handleApiJsonError(res.status, json, 'Failed to create workspace.');
+      if (!res.data?.user) {
+        handleConsoleError(res.status, res.error, res.code, 'Failed to create workspace.');
         return;
       }
       setNewName('');
@@ -409,7 +334,7 @@ export function AdminDashboard({
       setNewPlan('growth');
       setShowCreateForm(false);
       await fetchOverview();
-      showNotice(`Created ${json.user.plan} workspace for ${json.user.domain}.`);
+      showNotice(`Created ${res.data.user.plan} workspace for ${res.data.user.domain}.`);
     } catch {
       setErrorMsg('Network error creating workspace.');
     } finally {
@@ -421,21 +346,12 @@ export function AdminDashboard({
     setEnteringUserId(userId);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/impersonate', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ userId }),
-      });
-      const json = (await res.json()) as { user?: ManagedUser; error?: string; code?: string };
-      if (!res.ok || !json.user) {
-        handleApiJsonError(res.status, json, 'Could not enter user workspace.');
+      const res = await callAdminConsole<{ user?: ManagedUser }>('impersonate-preview', { userId });
+      if (!res.data?.user) {
+        handleConsoleError(res.status, res.error, res.code, 'Could not enter user workspace.');
         return;
       }
-      onEnterUserDashboard(json.user);
+      onEnterUserDashboard(res.data.user);
     } catch {
       setErrorMsg('Network error switching into user workspace.');
     } finally {
@@ -450,22 +366,13 @@ export function AdminDashboard({
     setErrorMsg('');
     setUpdatingRoleId(target.id || target.email);
     try {
-      const res = await fetch('/api/admin/roles', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({
-          userId: target.id,
-          email: target.email,
-          role: target.nextRole,
-        }),
+      const res = await callAdminConsole<{ email?: string; role?: string }>('set-role', {
+        userId: target.id,
+        email: target.email,
+        role: target.nextRole,
       });
-      const json = (await res.json()) as { email?: string; role?: string; error?: string; code?: string };
-      if (!res.ok) {
-        handleApiJsonError(res.status, json, 'Could not update administrator role.');
+      if (res.error) {
+        handleConsoleError(res.status, res.error, res.code, 'Could not update administrator role.');
         return;
       }
       setAppointEmailInput('');
@@ -493,57 +400,17 @@ export function AdminDashboard({
     setAppointSubmitting(false);
   };
 
-  const handleUpdateOwnerEmail = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isOwner) return;
-    setErrorMsg('');
-    setUpdatingOwnerEmail(true);
-    try {
-      const res = await fetch('/api/admin/owner-email', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ email: ownerEmailInput.trim().toLowerCase() }),
-      });
-      const json = (await res.json()) as {
-        activeEmail?: string;
-        error?: string;
-        code?: string;
-      };
-      if (!res.ok) {
-        handleApiJsonError(res.status, json, 'Could not update OWNER email.');
-        return;
-      }
-      setOwnerEmailInput('');
-      await fetchOverview();
-      showNotice(`Updated primary OWNER email to ${json.activeEmail}.`);
-    } catch {
-      setErrorMsg('Network error updating OWNER email.');
-    } finally {
-      setUpdatingOwnerEmail(false);
-    }
-  };
-
   const handleToggleOwnerMfaRequirement = async (nextVal: boolean) => {
     if (!isOwner) return;
     setUpdatingMfaSetting(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/security-settings', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ requireOwnerMfa: nextVal }),
-      });
-      const json = (await res.json()) as { requireOwnerMfa?: boolean; error?: string; code?: string };
-      if (!res.ok) {
-        handleApiJsonError(res.status, json, 'Unable to update MFA requirement.');
+      const res = await callAdminConsole<{ requireOwnerMfa?: boolean }>(
+        'update-security-settings',
+        { requireOwnerMfa: nextVal }
+      );
+      if (res.error) {
+        handleConsoleError(res.status, res.error, res.code, 'Unable to update MFA requirement.');
         return;
       }
       await fetchOverview();
@@ -583,6 +450,7 @@ export function AdminDashboard({
       setMfaQrSvg(null);
       setMfaSecret(null);
       setMfaCodeInput('');
+      await fetchOverview();
       showNotice('Authenticator MFA verified and bound to OWNER account.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid 6-digit MFA code.');
@@ -597,25 +465,19 @@ export function AdminDashboard({
     setSavingConfig(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/admin/config', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(configDraft),
+      const res = await callAdminConsole<{ siteConfig?: SiteConfig }>('update-config', {
+        ...configDraft,
       });
-      const json = (await res.json()) as {
-        siteConfig?: SiteConfig;
-        error?: string;
-        code?: string;
-      };
-      if (!res.ok || !json.siteConfig) {
-        handleApiJsonError(res.status, json, 'Failed to update platform configuration.');
+      if (!res.data?.siteConfig) {
+        handleConsoleError(
+          res.status,
+          res.error,
+          res.code,
+          'Failed to update platform configuration.'
+        );
         return;
       }
-      onConfigUpdated(json.siteConfig);
+      onConfigUpdated(res.data.siteConfig);
       await fetchOverview();
       showNotice('Platform configuration saved and synced across AEOBeacon.');
     } catch {
@@ -672,19 +534,6 @@ export function AdminDashboard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {isOwner && !activeSession.reauthValid && (
-              <button
-                type="button"
-                onClick={() => {
-                  setReauthError('');
-                  setReauthOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-200 bg-amber-950/50 hover:bg-amber-900/50 border border-amber-700/50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Verify Passcode</span>
-              </button>
-            )}
             {ownerAccount && isOwner && (
               <button
                 type="button"
@@ -770,6 +619,9 @@ export function AdminDashboard({
         <div className="flex items-center gap-2 border-b border-slate-800 pb-3 overflow-x-auto">
           {[
             { id: 'users' as const, label: 'Workspaces & Users', icon: Users },
+            ...(isOwner
+              ? [{ id: 'bi' as const, label: 'Business Intelligence', icon: TrendingUp }]
+              : []),
             { id: 'analytics' as const, label: 'Site Analytics', icon: BarChart3 },
             { id: 'config' as const, label: 'Plans & Banner', icon: Sliders },
             { id: 'access' as const, label: 'Roles, Admins & MFA', icon: KeyRound },
@@ -1134,6 +986,16 @@ export function AdminDashboard({
                   </table>
                 </div>
               </div>
+            )}
+
+            {/* OWNER-Only Business Intelligence & Marketing Analytics */}
+            {activeTab === 'bi' && isOwner && (
+              <OwnerBiSection
+                users={users}
+                onRefreshConsole={fetchOverview}
+                onError={setErrorMsg}
+                onNotice={showNotice}
+              />
             )}
 
             {/* Tab 2: Automatic Plain-Language Site Analytics */}
@@ -1778,37 +1640,6 @@ export function AdminDashboard({
                     )}
                   </div>
 
-                  {/* OWNER Contact Email Update */}
-                  {isOwner && (
-                    <form
-                      onSubmit={handleUpdateOwnerEmail}
-                      className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 sm:p-6 space-y-3"
-                    >
-                      <h3 className="font-display text-sm font-bold text-white">
-                        Update Primary OWNER Contact Email
-                      </h3>
-                      <p className="text-xs text-slate-400">
-                        Only the OWNER can change the primary owner email (requires fresh reauthentication).
-                      </p>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="email"
-                          required
-                          value={ownerEmailInput}
-                          onChange={(e) => setOwnerEmailInput(e.target.value)}
-                          placeholder="new-owner@yourcompany.com"
-                          className="flex-1 px-3 py-2 text-xs font-mono bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                        />
-                        <button
-                          type="submit"
-                          disabled={updatingOwnerEmail}
-                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer whitespace-nowrap"
-                        >
-                          {updatingOwnerEmail ? 'Updating...' : 'Update OWNER Email'}
-                        </button>
-                      </div>
-                    </form>
-                  )}
                 </div>
               </div>
             )}
@@ -1894,56 +1725,6 @@ export function AdminDashboard({
           </>
         )}
       </div>
-
-      {/* Sensitive-Action Reauthentication Modal */}
-      {reauthOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reauth-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-[#0B1224] border border-slate-700 p-5 sm:p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center gap-2.5">
-              <Lock className="w-5 h-5 text-amber-300" />
-              <h2 id="reauth-modal-title" className="font-display text-base font-bold text-white">
-                Confirm OWNER Passcode
-              </h2>
-            </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Your recent confirmation window expired. Re-enter the server passcode to authorize
-              sensitive role, deletion, or platform configuration changes for the next 10 minutes.
-            </p>
-            <form onSubmit={handleConfirmReauth} className="space-y-3">
-              <input
-                type="password"
-                required
-                value={reauthPasscode}
-                onChange={(e) => setReauthPasscode(e.target.value)}
-                placeholder="Enter server passcode"
-                className="w-full px-3.5 py-2.5 text-sm bg-[#060B19] border border-slate-700 rounded-lg text-white"
-              />
-              {reauthError && <p className="text-xs text-red-400">{reauthError}</p>}
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setReauthOpen(false)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={reauthSubmitting}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
-                >
-                  {reauthSubmitting ? 'Verifying...' : 'Confirm Identity'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
