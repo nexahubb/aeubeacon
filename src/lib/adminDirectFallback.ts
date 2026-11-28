@@ -270,9 +270,7 @@ export async function executeAdminDirectFallback<T = Record<string, unknown>>(
             .order('created_at', { ascending: false }),
           client
             .from('workspaces')
-            .select(
-              'id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at'
-            )
+            .select('*')
             .order('created_at', { ascending: false }),
           client.from('public_site_settings').select('*').eq('id', 1).maybeSingle(),
           client
@@ -367,8 +365,14 @@ export async function executeAdminDirectFallback<T = Record<string, unknown>>(
           profileId: p.id,
           name: p.full_name || p.email,
           email: p.email,
+          workEmail: (ws?.work_email as string) || undefined,
           company: (ws?.company as string) || p.company || p.email,
           domain: (ws?.domain as string) || p.email.split('@')[1] || 'workspace.local',
+          industry: (ws?.industry as string) || '',
+          targetRegion: (ws?.target_region as string) || 'Global',
+          competitors: Array.isArray(ws?.competitors) ? ws.competitors : [],
+          enabledLlms: Array.isArray(ws?.enabled_llms) ? ws.enabled_llms : ['chatgpt', 'perplexity'],
+          setupCompleted: Boolean(ws?.setup_completed),
           role: p.role as AccountRole,
           plan: ((ws?.plan as PlanTier) || 'starter') as PlanTier,
           status: ((ws?.status as 'active' | 'suspended') || p.status) as 'active' | 'suspended',
@@ -584,16 +588,12 @@ export async function executeAdminDirectFallback<T = Record<string, unknown>>(
       const { data: ws } = userId
         ? await client
             .from('workspaces')
-            .select(
-              'id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at'
-            )
+            .select('*')
             .eq('id', userId)
             .maybeSingle()
         : await client
             .from('workspaces')
-            .select(
-              'id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at'
-            )
+            .select('*')
             .eq('owner_id', callerProfile.id)
             .maybeSingle();
 
@@ -633,8 +633,18 @@ export async function executeAdminDirectFallback<T = Record<string, unknown>>(
             profileId: targetProfile.id,
             name: targetProfile.full_name || targetProfile.email,
             email: targetProfile.email,
+            workEmail: (ws as Record<string, unknown>).work_email || undefined,
             company: ws.company,
             domain: ws.domain,
+            industry: (ws as Record<string, unknown>).industry || '',
+            targetRegion: (ws as Record<string, unknown>).target_region || 'Global',
+            competitors: Array.isArray((ws as Record<string, unknown>).competitors)
+              ? (ws as Record<string, unknown>).competitors
+              : [],
+            enabledLlms: Array.isArray((ws as Record<string, unknown>).enabled_llms)
+              ? (ws as Record<string, unknown>).enabled_llms
+              : ['chatgpt', 'perplexity'],
+            setupCompleted: Boolean((ws as Record<string, unknown>).setup_completed),
             role: targetProfile.role,
             plan: ws.plan,
             status: ws.status,
@@ -1258,7 +1268,7 @@ export async function executeAdminDirectFallback<T = Record<string, unknown>>(
       }
 
       const patch: Record<string, unknown> = {};
-      if (payload.status === 'active' || payload.status === 'paused') {
+      if (payload.status === 'active' || payload.status === 'paused' || payload.status === 'stopped') {
         patch.status = payload.status;
       }
       const rawLevel = payload.permissionLevel ?? payload.permission_level;

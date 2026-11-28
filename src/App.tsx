@@ -286,9 +286,16 @@ export default function App() {
               profileId: profile.id,
               name: profile.full_name || profile.email,
               email: profile.email,
-              workEmail: profile.work_email || undefined,
+              workEmail: ws?.work_email || profile.work_email || undefined,
               company: ws?.company || profile.company || profile.full_name || 'AEOBeacon',
               domain: ws?.domain || 'pending-setup.com',
+              industry: ws?.industry || '',
+              targetRegion: ws?.target_region || 'Global',
+              competitors: Array.isArray(ws?.competitors) ? ws.competitors : [],
+              enabledLlms: Array.isArray(ws?.enabled_llms)
+                ? ws.enabled_llms
+                : ['chatgpt', 'perplexity'],
+              setupCompleted: Boolean(ws?.setup_completed),
               role: profile.role,
               isOwner: profile.is_owner,
               plan: ws?.plan || 'starter',
@@ -610,12 +617,12 @@ export default function App() {
 
   const handleSwitchToUserView = async () => {
     if (!adminUser) return;
-    if (activeUser) {
-      setViewMode('user');
-      return;
-    }
     try {
-      const res = await callAdminConsole<{ user?: ManagedUser }>('impersonate-preview', {});
+      const targetWsId = activeUser?.id;
+      const res = await callAdminConsole<{ user?: ManagedUser }>(
+        'impersonate-preview',
+        targetWsId ? { userId: targetWsId } : {}
+      );
       if (res.status === 401) {
         handleLockSession();
         return;
@@ -623,9 +630,13 @@ export default function App() {
       if (res.data?.user) {
         setActiveUser(res.data.user);
         setViewMode('user');
+        return;
       }
     } catch {
-      // Ignore network hiccup
+      // Fall back to cached activeUser when already selected
+    }
+    if (activeUser) {
+      setViewMode('user');
     }
   };
 

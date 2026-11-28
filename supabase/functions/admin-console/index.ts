@@ -427,7 +427,7 @@ Deno.serve(async (req) => {
           .order('created_at', { ascending: false }),
         adminClient
           .from('workspaces')
-          .select('id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at')
+          .select('*')
           .order('created_at', { ascending: false }),
         adminClient.from('public_site_settings').select('*').eq('id', 1).maybeSingle(),
         adminClient
@@ -513,8 +513,14 @@ Deno.serve(async (req) => {
           profileId: p.id,
           name: p.full_name || p.email,
           email: p.email,
+          workEmail: (ws?.work_email as string) || undefined,
           company: (ws?.company as string) || p.company || p.email,
           domain: (ws?.domain as string) || p.email.split('@')[1] || 'workspace.local',
+          industry: (ws?.industry as string) || '',
+          targetRegion: (ws?.target_region as string) || 'Global',
+          competitors: Array.isArray(ws?.competitors) ? ws.competitors : [],
+          enabledLlms: Array.isArray(ws?.enabled_llms) ? ws.enabled_llms : ['chatgpt', 'perplexity'],
+          setupCompleted: Boolean(ws?.setup_completed),
           role: p.role as AccountRole,
           plan: ((ws?.plan as PlanTier) || 'starter') as PlanTier,
           status: ((ws?.status as 'active' | 'suspended') || p.status) as 'active' | 'suspended',
@@ -1109,12 +1115,12 @@ Deno.serve(async (req) => {
       const { data: ws } = userId
         ? await adminClient
             .from('workspaces')
-            .select('id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at')
+            .select('*')
             .eq('id', userId)
             .maybeSingle()
         : await adminClient
             .from('workspaces')
-            .select('id, owner_id, company, domain, plan, status, prompts_per_week_limit, audit_pages_limit, llms_count, created_at')
+            .select('*')
             .eq('owner_id', actor.userId)
             .maybeSingle();
 
@@ -1156,10 +1162,21 @@ Deno.serve(async (req) => {
         JSON.stringify({
           user: {
             id: ws.id,
+            profileId: targetProfile.id,
             name: targetProfile.full_name || targetProfile.email,
             email: targetProfile.email,
+            workEmail: (ws as Record<string, unknown>).work_email || undefined,
             company: ws.company,
             domain: ws.domain,
+            industry: (ws as Record<string, unknown>).industry || '',
+            targetRegion: (ws as Record<string, unknown>).target_region || 'Global',
+            competitors: Array.isArray((ws as Record<string, unknown>).competitors)
+              ? (ws as Record<string, unknown>).competitors
+              : [],
+            enabledLlms: Array.isArray((ws as Record<string, unknown>).enabled_llms)
+              ? (ws as Record<string, unknown>).enabled_llms
+              : ['chatgpt', 'perplexity'],
+            setupCompleted: Boolean((ws as Record<string, unknown>).setup_completed),
             role: targetProfile.role,
             plan: ws.plan,
             status: ws.status,
@@ -1807,7 +1824,7 @@ Deno.serve(async (req) => {
       }
 
       const patch: Record<string, unknown> = {};
-      if (body.status === 'active' || body.status === 'paused') {
+      if (body.status === 'active' || body.status === 'paused' || body.status === 'stopped') {
         patch.status = body.status;
       }
       if (body.permission_level !== undefined || body.permissionLevel !== undefined) {

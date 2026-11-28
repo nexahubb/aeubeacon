@@ -924,5 +924,106 @@ describe('7. Autonomous Executive AI Agents RBAC, Live Analysis & Guardrails (00
     assert.equal(agentsSql.includes('pg_cron'), true);
     assert.equal(agentsSql.includes('x-cron-secret'), true);
   });
+
+  it('CTO official detects technical maintenance issues & auto-remediates at Level 3, and 0010 migration adds stopped + workspace execution schema', () => {
+    const now = new Date('2026-11-28T05:00:00.000Z');
+    const ctoTasks = normalizeAssignedTasks([
+      {
+        id: 'cto-technical-maintenance',
+        title: 'Handle all technical problems & platform maintenance',
+        instruction: 'Monitor telemetry error events, stalled audits, and high-severity blockers.',
+        target_metric: 'technicalMaintenance',
+        auto_fix_enabled: true,
+        active: true,
+      },
+    ]);
+
+    const ctoSnapshot: AgentLiveSnapshot = {
+      authUserCount: 2,
+      unverifiedAuthUsers: 0,
+      profiles: [],
+      userSubscriptions: [],
+      workspaces: [
+        {
+          id: 'ws-stalled',
+          owner_id: 'u1',
+          company: 'Acme',
+          domain: 'acme.com',
+          plan: 'growth',
+          status: 'active',
+          prompts_per_week_limit: 1400,
+          audit_pages_limit: 500,
+          llms_count: 8,
+          audit_runs_used_month: 0,
+          last_audit_at: null,
+          created_at: '2026-11-01T00:00:00.000Z',
+        },
+      ],
+      auditFindings: [
+        {
+          id: 'af-1',
+          workspace_id: 'ws-stalled',
+          category: 'Structured Data',
+          severity: 'High',
+          scanned_at: '2026-11-27T00:00:00.000Z',
+        },
+      ],
+      trackedPrompts: [],
+      visibilitySnapshots: [],
+      optimizationTasks: [
+        {
+          id: 'opt-1',
+          workspace_id: 'ws-stalled',
+          category: 'Structured Data',
+          impact: 'High',
+          stage: 'Detected',
+          created_at: '2026-11-27T00:00:00.000Z',
+        },
+      ],
+      leads: [],
+      analyticsEvents: [
+        {
+          id: 'ev-err',
+          user_id: 'u1',
+          event_name: 'audit_fetch_error',
+          section: 'audit',
+          label: 'timeout',
+          metadata: null,
+          created_at: '2026-11-28T04:00:00.000Z',
+        },
+      ],
+      siteSettings: null,
+    };
+
+    const ctoL3 = analyzeExecutiveAgent(
+      {
+        role_code: 'CTO',
+        name: 'CTO Agent - Infra & AEO Engine',
+        responsibilities: 'Handle every technical problem and platform maintenance.',
+        permission_level: 3,
+        assigned_tasks: ctoTasks,
+      },
+      ctoSnapshot,
+      now
+    );
+
+    assert.equal(Number(ctoL3.metrics_analyzed.technicalMaintenance) > 0, true);
+    assert.equal(ctoL3.run_status, 'action_taken');
+    assert.equal(ctoL3.tasks_executed[0]?.status, 'auto_fixed');
+    assert.equal(ctoL3.remediationPlan.stalledWorkspaceIds.includes('ws-stalled'), true);
+
+    const migration10 = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0010_workspace_execution_schema.sql'),
+      'utf8'
+    );
+    assert.equal(migration10.includes("'stopped'"), true);
+    assert.equal(migration10.includes('cto-technical-maintenance'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS industry'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS target_region'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS competitors'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS enabled_llms'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS setup_completed'), true);
+    assert.equal(migration10.includes('ADD COLUMN IF NOT EXISTS latest_visibility_pct'), true);
+  });
 });
 

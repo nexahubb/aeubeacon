@@ -157,28 +157,36 @@ export function WorkflowSection() {
                     transition={{ duration: 0.25 }}
                     className="space-y-5"
                   >
-                    <div className="space-y-2">
-                      <label className="text-xs font-medium text-slate-400">Website Domain</label>
-                      <div className="flex items-center gap-3 px-3.5 sm:px-4 py-3 rounded-lg bg-[#060B19] border border-slate-700 min-w-0">
-                        <Globe className="w-4 h-4 text-blue-400 shrink-0" />
-                        <span className="font-mono text-xs sm:text-sm text-white truncate">
-                          https://kestrelbilling.com
-                        </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-slate-400">Website Domain</label>
+                        <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg bg-[#060B19] border border-slate-700 min-w-0">
+                          <Globe className="w-4 h-4 text-blue-400 shrink-0" />
+                          <span className="font-mono text-xs text-white truncate">
+                            kestrelbilling.com
+                          </span>
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-slate-400">Category &amp; Region</label>
+                        <div className="px-3.5 py-2.5 rounded-lg bg-[#060B19] border border-slate-700 text-xs text-slate-200 truncate">
+                          B2B Billing SaaS · Global
+                        </div>
                       </div>
                     </div>
 
-                    <div className="space-y-3 pt-2">
+                    <div className="space-y-2.5 pt-1">
                       {[
-                        'Website detected and canonical host verified',
-                        '42 public product, pricing, and documentation pages discovered',
-                        'Website AEO inspection starting (robots.txt, JSON-LD, HTML)',
-                        'Project successfully created in workspace',
+                        'Brand profile, production domain & alert email saved',
+                        'Competitors added (Ordway Systems, RivetBooks, MeterFlow)',
+                        'Active AI engines selected (up to 8 LLMs)',
+                        'Buyer-intent prompts queued for live visibility scanning',
                       ].map((line, i) => {
                         const done = connectProgress > i;
                         return (
                           <div
                             key={line}
-                            className={`flex items-center gap-3 px-4 py-3 rounded-lg border transition-colors ${
+                            className={`flex items-center gap-3 px-4 py-2.5 rounded-lg border transition-colors ${
                               done
                                 ? 'bg-[#081229] border-teal-500/40 text-slate-100'
                                 : 'bg-[#060B19] border-slate-800/80 text-slate-500'
@@ -189,7 +197,7 @@ export function WorkflowSection() {
                                 done ? 'text-teal-400' : 'text-slate-600'
                               }`}
                             />
-                            <span className="text-sm">{line}</span>
+                            <span className="text-xs sm:text-sm">{line}</span>
                           </div>
                         );
                       })}
@@ -207,7 +215,9 @@ export function WorkflowSection() {
                     className="space-y-5"
                   >
                     <div className="bg-[#060B19] border border-slate-800 rounded-lg p-4">
-                      <div className="text-xs text-slate-400 mb-1">Example Tracked Prompt (Demonstration Data)</div>
+                      <div className="text-xs text-slate-400 mb-1">
+                        Example Tracked Buyer Prompt (Demonstration Data)
+                      </div>
                       <div className="text-sm font-medium text-white">
                         &ldquo;What are the most reliable usage-based billing platforms for B2B SaaS?&rdquo;
                       </div>
@@ -239,9 +249,9 @@ export function WorkflowSection() {
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 pt-2 border-t border-slate-800 text-xs">
                       <div className="flex sm:block items-center justify-between">
-                        <div className="text-slate-400">Brand Mentions</div>
+                        <div className="text-slate-400">Engines Evaluated</div>
                         <div className="font-mono text-sm sm:text-base font-semibold text-white tabular-nums sm:mt-0.5">
-                          6 / 8 engines
+                          Up to 8 LLMs
                         </div>
                       </div>
                       <div className="flex sm:block items-center justify-between gap-2">
@@ -369,17 +379,18 @@ export function WorkflowSection() {
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-blue-400 font-medium flex items-center gap-1.5">
                           <SlidersHorizontal className="w-3.5 h-3.5" />
-                          <span>Optimization Recommendation</span>
+                          <span>Live Audit Check → Task Auto-Created</span>
                         </span>
                         <span className="text-slate-400 font-mono text-[11px] truncate">
-                          /solutions/usage-based-billing
+                          /robots.txt · JSON-LD · /sitemap.xml
                         </span>
                       </div>
                       <div className="text-base font-semibold text-white">
-                        Deploy SoftwareApplication &amp; FAQPage JSON-LD schema
+                        Deploy Organization, Product &amp; FAQPage JSON-LD schema
                       </div>
                       <p className="text-xs text-slate-400">
-                        Structured entities align product features and pricing tiers with AI retrieval parsers.
+                        Live HTTPS inspection detects missing schema or blocked AI bots and pushes
+                        copy-ready tasks directly into your Tasks pipeline.
                       </p>
                     </div>
 
@@ -406,11 +417,11 @@ export function WorkflowSection() {
                     </div>
 
                     <div className="text-xs text-slate-300 bg-[#081229] border border-slate-800 rounded-lg px-4 py-3">
-                      Current lifecycle state:{' '}
+                      Current task stage:{' '}
                       <span className="font-semibold text-teal-400">
                         {OPTIMIZATION_STAGES[optStageIdx]}
                       </span>{' '}
-                      — scheduled re-crawl confirms schema detection before baseline comparison.
+                      — re-run Website Audit anytime to confirm technical fixes.
                     </div>
                   </motion.div>
                 )}
@@ -427,7 +438,7 @@ export function WorkflowSection() {
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-300 font-medium flex items-center gap-1.5">
                         <BarChart3 className="w-4 h-4 text-teal-400" />
-                        <span>Illustrative Historical Visibility Trend</span>
+                        <span>Executive Summary &amp; CSV Export (Demonstration Data)</span>
                       </span>
                       <span className="font-mono text-teal-400 tabular-nums">24% → 47% (May–Dec)</span>
                     </div>
@@ -453,9 +464,8 @@ export function WorkflowSection() {
                     </div>
 
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Illustrative workflow example only. Tracking outcomes vary by industry
-                      competition, domain authority, and third-party AI model updates; optimization
-                      does not guarantee a specific placement.
+                      Every workspace generates live executive summaries combining AI visibility
+                      snapshots, competitor share, and verified tasks—downloadable as CSV anytime.
                     </p>
                   </motion.div>
                 )}

@@ -23,7 +23,7 @@ export function VisibilityTrendChart({
   );
 
   const columnCount = safeSeries.length;
-  const svgWidth = columnCount * 100;
+  const svgWidth = Math.max(100, columnCount * 100);
 
   const polylinePoints = heights
     .map((h, idx) => {
@@ -33,7 +33,10 @@ export function VisibilityTrendChart({
     })
     .join(' ');
 
-  const areaPoints = `50,100 ${polylinePoints} ${(columnCount - 1) * 100 + 50},100`;
+  const areaPoints =
+    columnCount === 1
+      ? `25,100 50,${(100 - heights[0]).toFixed(2)} 75,100`
+      : `50,100 ${polylinePoints} ${(columnCount - 1) * 100 + 50},100`;
   const firstY = (100 - heights[0]).toFixed(2);
   const lastY = (100 - heights[heights.length - 1]).toFixed(2);
 
@@ -67,41 +70,47 @@ export function VisibilityTrendChart({
 
           <polygon points={areaPoints} fill="url(#aeoFluctuatingArea)" />
 
-          {/* Net rising trend reference from first month to latest month */}
-          <line
-            x1="50"
-            y1={firstY}
-            x2={(columnCount - 1) * 100 + 50}
-            y2={lastY}
-            stroke="#14B8A6"
-            strokeWidth="1.5"
-            strokeDasharray="4 4"
-            strokeOpacity="0.45"
-            vectorEffect="non-scaling-stroke"
-          />
-
-          {/* Fluctuating month-to-month trajectory */}
-          <polyline
-            fill="none"
-            stroke="#38BDF8"
-            strokeWidth="2.5"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            points={polylinePoints}
-            vectorEffect="non-scaling-stroke"
-          />
+          {columnCount > 1 && (
+            <>
+              <line
+                x1="50"
+                y1={firstY}
+                x2={(columnCount - 1) * 100 + 50}
+                y2={lastY}
+                stroke="#14B8A6"
+                strokeWidth="1.5"
+                strokeDasharray="4 4"
+                strokeOpacity="0.45"
+                vectorEffect="non-scaling-stroke"
+              />
+              <polyline
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth="2.5"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                points={polylinePoints}
+                vectorEffect="non-scaling-stroke"
+              />
+            </>
+          )}
         </svg>
 
         {/* Aligned vertical bars + circular nodes + percentage labels */}
-        <div className="relative z-10 grid grid-cols-8 h-full">
+        <div
+          className="relative z-10 grid h-full"
+          style={{ gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))` }}
+        >
           {safeSeries.map((val, idx) => {
             const h = heights[idx];
             const prev = idx > 0 ? safeSeries[idx - 1] : val;
             const isDip = idx > 0 && val < prev;
 
             return (
-              <div key={labels[idx] ?? idx} className="relative h-full px-1 sm:px-2.5 flex justify-center">
-                {/* Percentage readout floating cleanly above each node */}
+              <div
+                key={`${labels[idx] ?? 'pt'}-${idx}`}
+                className="relative h-full px-1 sm:px-2.5 flex justify-center"
+              >
                 <span
                   style={{ bottom: `calc(${h.toFixed(1)}% + 8px)` }}
                   className={`absolute font-mono text-[10px] sm:text-xs font-medium tabular-nums leading-none ${
@@ -111,7 +120,6 @@ export function VisibilityTrendChart({
                   {val}%
                 </span>
 
-                {/* Subtle bar column anchoring each month */}
                 <div
                   style={{ height: `${h.toFixed(1)}%` }}
                   className={`self-end w-full max-w-[38px] rounded-t-md border-t transition-colors ${
@@ -121,7 +129,6 @@ export function VisibilityTrendChart({
                   }`}
                 />
 
-                {/* Circular data point marker aligned to SVG polyline vertex */}
                 <span
                   aria-hidden="true"
                   style={{ bottom: `calc(${h.toFixed(1)}% - 4px)` }}
@@ -135,15 +142,18 @@ export function VisibilityTrendChart({
         </div>
       </div>
 
-      {/* Month axis labels & subtle month-over-month delta */}
-      <div className="grid grid-cols-8 pt-2 border-t border-slate-800/80 text-center">
+      {/* Period axis labels & subtle period-over-period delta */}
+      <div
+        className="grid pt-2 border-t border-slate-800/80 text-center"
+        style={{ gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))` }}
+      >
         {safeSeries.map((val, idx) => {
           const prev = idx > 0 ? safeSeries[idx - 1] : val;
           const delta = val - prev;
           return (
-            <div key={labels[idx] ?? idx} className="space-y-0.5">
-              <div className="font-mono text-[10px] sm:text-[11px] text-slate-400">
-                {labels[idx] ?? ''}
+            <div key={`${labels[idx] ?? 'lbl'}-${idx}`} className="space-y-0.5">
+              <div className="font-mono text-[10px] sm:text-[11px] text-slate-400 truncate px-1">
+                {labels[idx] ?? `Run ${idx + 1}`}
               </div>
               {idx > 0 ? (
                 <div

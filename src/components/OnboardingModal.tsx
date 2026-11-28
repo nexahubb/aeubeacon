@@ -5,13 +5,14 @@ import { isSupabaseConfigured } from '../lib/supabaseClient';
 import {
   fetchCurrentProfile,
   fetchUserWorkspaces,
+  runPublicFreeAuditPreview,
   sendPasswordResetEmail,
   signInWithGoogleSupabase,
   signInWithSupabase,
   signUpWithSupabase,
   submitPublicLead,
 } from '../lib/supabaseApi';
-import type { ManagedUser } from '../types/admin';
+import type { FreeAuditResult, ManagedUser } from '../types/admin';
 import { TrustIndicators } from './TrustIndicators';
 
 export type OnboardingMode = 'register' | 'audit' | 'signin';
@@ -86,9 +87,9 @@ export function OnboardingModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [infoNotice, setInfoNotice] = useState('');
 
-  // Audit Simulation State
+  // Live Free Audit State
   const [auditRunning, setAuditRunning] = useState(false);
-  const [auditComplete, setAuditComplete] = useState(false);
+  const [auditResult, setAuditResult] = useState<FreeAuditResult | null>(null);
 
   // Registration / Sign-in State
   const [registerSubmitting, setRegisterSubmitting] = useState(false);
@@ -103,7 +104,7 @@ export function OnboardingModal({
     setInfoNotice('');
     setPasswordInput('');
     setAuditRunning(false);
-    setAuditComplete(false);
+    setAuditResult(null);
     setRegisterSubmitting(false);
     setGoogleSubmitting(false);
     setRegisterSuccess(false);
@@ -114,21 +115,6 @@ export function OnboardingModal({
   }, [isOpen, initialMode, selectedPlan, sourceSection]);
 
   if (!isOpen) return null;
-
-  const recordLead = (payload: {
-    type: 'audit' | 'register';
-    name?: string;
-    email?: string;
-    domain: string;
-    plan: string;
-  }) => {
-    submitPublicLead({
-      ...payload,
-      sourceSection,
-    }).catch(() => {
-      // Non-blocking lead persistence
-    });
-  };
 
   const hydrateAndOpenSupabaseWorkspace = async (): Promise<ManagedUser | null> => {
     const [profile, workspaces] = await Promise.all([
@@ -189,7 +175,7 @@ export function OnboardingModal({
     }
   };
 
-  const handleRunAudit = (e: React.FormEvent) => {
+  const handleRunAudit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     if (!isValidDomainOrUrl(domainInput)) {
@@ -199,26 +185,24 @@ export function OnboardingModal({
 
     const hostname = new URL(normalizeUrl(domainInput)).hostname;
     setAuditRunning(true);
-    setAuditComplete(false);
+    setAuditResult(null);
     trackEvent('free_audit_start', {
       section: sourceSection,
       label: 'free_audit_preview',
     });
 
-    recordLead({
-      type: 'audit',
-      domain: hostname,
-      plan: 'audit-preview',
-    });
-
-    window.setTimeout(() => {
-      setAuditRunning(false);
-      setAuditComplete(true);
+    try {
+      const result = await runPublicFreeAuditPreview(hostname, sourceSection);
+      setAuditResult(result);
       trackEvent('free_audit_complete', {
         section: sourceSection,
         label: 'free_audit_preview_complete',
       });
-    }, 1100);
+    } catch {
+      setErrorMsg('Unable to complete the website inspection right now. Please try again.');
+    } finally {
+      setAuditRunning(false);
+    }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -245,12 +229,15 @@ export function OnboardingModal({
     const emailHost = cleanEmail.split('@')[1] || 'pending-setup.com';
     const assignedPlan = 'starter';
     setRegisterSubmitting(true);
-    recordLead({
+    submitPublicLead({
       type: 'register',
       name: cleanName,
       email: cleanEmail,
       domain: emailHost,
       plan: assignedPlan,
+      sourceSection,
+    }).catch(() => {
+      // Non-blocking lead persistence
     });
 
     if (supabaseReady) {
@@ -361,10 +348,6 @@ export function OnboardingModal({
     }
   };
 
-  const normalizedDomain = isValidDomainOrUrl(domainInput)
-    ? new URL(normalizeUrl(domainInput)).hostname
-    : domainInput;
-
   return (
     <div
       role="dialog"
@@ -440,15 +423,15 @@ export function OnboardingModal({
             <div className="space-y-5">
               <div>
                 <h2 id="onboarding-modal-title" className="font-display text-xl font-bold text-white">
-                  Run a Free Website AEO Audit Preview
+                  Run a Free Website AEO Audit
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Enter a domain to preview the checks AEOBeacon performs (illustrative preview—no
-                  paid AI API credits consumed).
+                  Enter any public website domain to run the same live HTTPS checks used inside your
+                  AEOBeacon workspace (/robots.txt AI crawlers, JSON-LD schema, canonicals &amp; sitemap).
                 </p>
               </div>
 
-              <form onSubmit={handleRunAudit} className="space-y-3">
+              <form onSubmit={(e) => void handleRunAudit(e)} className="space-y-3">
                 <div className="flex flex-col sm:flex-row gap-2.5">
                   <div className="relative flex-1">
                     <Globe className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
@@ -469,59 +452,72 @@ export function OnboardingModal({
                     {auditRunning ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Inspecting...</span>
+                        <span>Inspecting HTTPS...</span>
                       </>
                     ) : (
-                      <span>Run Audit Preview</span>
+                      <span>Run Free Audit</span>
                     )}
                   </button>
                 </div>
                 {errorMsg && <p className="text-xs text-red-400">{errorMsg}</p>}
               </form>
 
-              {auditComplete && (
+              {auditResult && (
                 <div className="bg-[#060B19] border border-slate-800 rounded-xl p-4 space-y-4">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-teal-400">
-                      Audit Snapshot for {normalizedDomain}
+                      Live Audit Report for {auditResult.domain}
                     </span>
-                    <span className="text-amber-300 font-medium">3 Priority Gaps Found</span>
+                    <span className="font-mono font-semibold text-white tabular-nums">
+                      Readiness: {auditResult.readinessScore}/100
+                    </span>
                   </div>
                   <TrustIndicators
                     variant="dark"
                     compact
-                    technicalStatus="2 Fixes Needed"
-                    citationStatus="Gap Scan Ready"
-                    reachStatus="8 LLMs Ready"
+                    technicalStatus={`${
+                      auditResult.findings.filter((f) => f.severity !== 'Pass').length
+                    } Item(s) Flagged`}
+                    citationStatus={auditResult.reachable ? 'HTTPS Reachable' : 'Check Needed'}
+                    reachStatus="Workspace Ready"
                   />
-                  <div className="space-y-2 text-xs text-slate-300">
-                    <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-                      <span>AI retrieval crawler access (robots.txt)</span>
-                      <span className="font-semibold text-amber-300">Needs Verification</span>
-                    </div>
-                    <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-                      <span>Product / FAQPage JSON-LD entities</span>
-                      <span className="font-semibold text-red-400">Missing Structured Data</span>
-                    </div>
-                    <div className="flex items-center justify-between py-1.5 border-b border-slate-800/80">
-                      <span>8-LLM brand &amp; citation baseline</span>
-                      <span className="font-semibold text-amber-300">Not Yet Tracked</span>
-                    </div>
-                    <div className="flex items-center justify-between py-1.5">
-                      <span>Static HTML heading &amp; answer clarity</span>
-                      <span className="font-semibold text-teal-400">Ready for Full Crawl</span>
-                    </div>
+                  <div className="space-y-2.5 text-xs text-slate-300">
+                    {auditResult.findings.map((finding, idx) => (
+                      <div
+                        key={`${finding.category}-${idx}`}
+                        className="p-3 rounded-lg bg-[#0B1224] border border-slate-800/80 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-400">{finding.category}</span>
+                          <span
+                            className={`font-semibold ${
+                              finding.severity === 'High'
+                                ? 'text-red-400'
+                                : finding.severity === 'Medium'
+                                ? 'text-amber-300'
+                                : 'text-teal-400'
+                            }`}
+                          >
+                            {finding.severity === 'Pass'
+                              ? 'Verified Pass'
+                              : `${finding.severity} Priority`}
+                          </span>
+                        </div>
+                        <div className="font-medium text-white">{finding.title}</div>
+                        <p className="text-[11px] text-teal-300">{finding.remediation}</p>
+                      </div>
+                    ))}
                   </div>
 
                   {/* Value Breakdown encouraging conversion */}
                   <div className="bg-[#0B1224] border border-blue-500/30 rounded-lg p-3.5 space-y-2">
                     <div className="text-xs font-semibold text-white">
-                      Unlock the full audit &amp; fix playbook for {normalizedDomain}
+                      Save this audit &amp; run AI visibility scans for {auditResult.domain}
                     </div>
                     <p className="text-xs text-slate-300 leading-relaxed">
-                      Start free on Starter ($0) or try Growth ($38/mo annual · 14-day free trial)
-                      to get page-by-page JSON-LD fixes, weekly 500-page re-crawls, competitor
-                      citation gaps, and daily tracking across all 8 LLMs.
+                      Create a free Starter ($0) workspace or upgrade to Growth ($38/mo annual) to
+                      save audit tasks, configure competitors &amp; buyer prompts, and scan visibility
+                      across up to 8 LLMs.
                     </p>
                     <div className="pt-1 flex flex-wrap items-center gap-2.5">
                       <button

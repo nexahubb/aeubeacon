@@ -58,6 +58,11 @@ export interface UserTelemetryPreview {
   }>;
 }
 
+export interface WorkspaceCompetitorConfig {
+  name: string;
+  domain: string;
+}
+
 export interface ManagedUser {
   id: string;
   profileId?: string;
@@ -66,6 +71,11 @@ export interface ManagedUser {
   workEmail?: string;
   company: string;
   domain: string;
+  industry?: string;
+  targetRegion?: string;
+  competitors?: WorkspaceCompetitorConfig[];
+  enabledLlms?: string[];
+  setupCompleted?: boolean;
   role: AccountRole;
   plan: PlanTier;
   status: 'active' | 'suspended';
@@ -79,6 +89,120 @@ export interface ManagedUser {
   billingCycle?: 'monthly' | 'annual' | null;
   subscriptionStatus?: string;
   currentPeriodEnd?: string | null;
+}
+
+export interface WorkspacePrompt {
+  id: string;
+  workspace_id: string;
+  prompt_text: string;
+  intent_stage: string;
+  schedule: 'daily' | 'weekly';
+  is_active: boolean;
+  last_checked_at?: string | null;
+  latest_visibility_pct?: number | null;
+  latest_mention_summary?: string;
+  engines_mentioned?: string[];
+  created_at: string;
+}
+
+export interface WorkspaceVisibilitySnapshot {
+  id: string;
+  workspace_id: string;
+  platform_id: string;
+  visibility_pct: number;
+  mention_count: number;
+  top_recommendation_rate: number;
+  snapshot_date: string;
+  created_at: string;
+}
+
+export interface WorkspaceCompetitorRow {
+  id: string;
+  workspace_id: string;
+  platform_id: string;
+  brand: string;
+  domain: string;
+  is_own_brand: boolean;
+  mention_share: number;
+  recommendation_share: number;
+  avg_position: number;
+  citation_count: number;
+  trend: string;
+  created_at: string;
+}
+
+export interface WorkspaceCitationRow {
+  id: string;
+  workspace_id: string;
+  domain: string;
+  category: string;
+  url: string;
+  frequency: number;
+  mentions_your_brand: boolean;
+  opportunity_note: string;
+  created_at: string;
+}
+
+export interface WorkspaceAuditFinding {
+  id: string;
+  workspace_id: string;
+  category: string;
+  severity: 'High' | 'Medium' | 'Pass';
+  title: string;
+  affected_url: string;
+  detail: string;
+  remediation: string;
+  scanned_at: string;
+}
+
+export interface WorkspaceOptimizationTask {
+  id: string;
+  workspace_id: string;
+  title: string;
+  category: string;
+  target_page: string;
+  impact: string;
+  effort: string;
+  stage: 'Detected' | 'Reviewed' | 'Approved' | 'Completed' | 'Verified';
+  summary: string;
+  steps: string[];
+  expected_effect: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceFullData {
+  workspaceMeta: {
+    company?: string;
+    domain?: string;
+    workEmail?: string;
+    industry?: string;
+    targetRegion?: string;
+    competitors?: WorkspaceCompetitorConfig[];
+    enabledLlms?: string[];
+    setupCompleted?: boolean;
+    auditRunsUsedMonth?: number;
+    lastAuditAt?: string | null;
+  } | null;
+  prompts: WorkspacePrompt[];
+  snapshots: WorkspaceVisibilitySnapshot[];
+  competitors: WorkspaceCompetitorRow[];
+  citations: WorkspaceCitationRow[];
+  auditFindings: WorkspaceAuditFinding[];
+  tasks: WorkspaceOptimizationTask[];
+}
+
+export interface FreeAuditResult {
+  domain: string;
+  readinessScore: number;
+  reachable: boolean;
+  findings: Array<{
+    category: string;
+    severity: 'High' | 'Medium' | 'Pass';
+    title: string;
+    affectedUrl: string;
+    remediation: string;
+  }>;
 }
 
 export interface UserSubscriptionRow {
@@ -778,45 +902,45 @@ export const OPTIMIZATION_TASKS: OptimizationTask[] = [
 export const WORKFLOW_STEPS = [
   {
     step: '01',
-    title: 'Connect Your Website',
-    shortLabel: 'Onboarding',
+    title: 'Configure Brand & Prompts',
+    shortLabel: 'Workspace Setup',
     description:
-      'Enter your domain to verify canonical host settings, inspect robots.txt AI crawler rules, and establish your monitoring baseline.',
+      'Add your company domain, category, target region, competitors, active AI engines, and the commercial buyer prompts you want to win.',
   },
   {
     step: '02',
-    title: 'Run Prompt Discovery',
-    shortLabel: '8 LLMs Tracked',
+    title: 'Scan AI Visibility',
+    shortLabel: 'Up to 8 LLMs',
     description:
-      'Monitor commercial buyer prompts across ChatGPT, Perplexity, Claude, Gemini, Google AI Overviews, Copilot, Grok, and DeepSeek.',
+      'Run live scans across ChatGPT, Perplexity, Claude, Gemini, Google AI Overviews, Copilot, Grok, and DeepSeek from one baseline.',
   },
   {
     step: '03',
     title: 'Benchmark Competitors',
-    shortLabel: 'Share of Voice',
+    shortLabel: 'Competitors',
     description:
-      'Compare brand mention share, top recommendation rate, and average answer position side by side against category rivals.',
+      'Compare brand mention share, top recommendation rate, and average answer position side by side against named category rivals.',
   },
   {
     step: '04',
     title: 'Map Citation Sources',
-    shortLabel: 'Citation Gaps',
+    shortLabel: 'Citations',
     description:
-      'Identify the exact review sites, docs, and publications AI models cite when recommending competitors instead of your brand.',
+      'Inspect cited third-party review pages, industry benchmarks, and documentation domains to spot brand omission gaps.',
   },
   {
     step: '05',
-    title: 'Execute AEO Fixes',
-    shortLabel: 'Optimization',
+    title: 'Audit Website & Track Tasks',
+    shortLabel: 'Audit & Tasks',
     description:
-      'Turn technical crawl and schema findings into structured tasks with clear implementation checklists and verification tracking.',
+      'Check live robots.txt AI bots, JSON-LD structured data, canonicals, and sitemaps—and advance generated fixes from Detected to Verified.',
   },
   {
     step: '06',
-    title: 'Verify Growth Over Time',
-    shortLabel: 'Reporting',
+    title: 'Export Executive Reports',
+    shortLabel: 'Reports',
     description:
-      'Measure period-over-period shifts in AI visibility, citation frequency, and recommendation share with clean executive exports.',
+      'Track period-over-period AI visibility and readiness progress with instant CSV downloads saved directly to workspace storage.',
   },
 ];
 
@@ -1081,7 +1205,7 @@ export const INFO_MODALS: Record<
 };
 
 export type AgentPermissionLevel = 1 | 2 | 3 | 4;
-export type AgentStatus = 'active' | 'paused';
+export type AgentStatus = 'active' | 'paused' | 'stopped';
 export type AgentScheduleInterval = '15m' | 'hourly' | 'daily';
 export type AgentRunStatus = 'success' | 'warning' | 'action_taken' | 'error';
 

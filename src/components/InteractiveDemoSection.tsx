@@ -8,6 +8,7 @@ import {
   Link2,
   SlidersHorizontal,
   FileText,
+  MessageSquare,
 } from 'lucide-react';
 import {
   AIPlatformId,
@@ -26,8 +27,9 @@ import { VisibilityTrendChart } from './VisibilityTrendChart';
 
 export type DemoTabId =
   | 'visibility'
-  | 'citations'
+  | 'prompts'
   | 'competitors'
+  | 'citations'
   | 'audit'
   | 'optimization'
   | 'report';
@@ -38,12 +40,13 @@ interface InteractiveDemoSectionProps {
 }
 
 const DEMO_TABS: Array<{ id: DemoTabId; label: string; icon: typeof BarChart3 }> = [
-  { id: 'visibility', label: 'Visibility', icon: BarChart3 },
-  { id: 'citations', label: 'Citations', icon: Link2 },
+  { id: 'visibility', label: 'AI Visibility', icon: BarChart3 },
+  { id: 'prompts', label: 'Prompts', icon: MessageSquare },
   { id: 'competitors', label: 'Competitors', icon: GitCompare },
+  { id: 'citations', label: 'Citations', icon: Link2 },
   { id: 'audit', label: 'Website Audit', icon: FileSearch },
-  { id: 'optimization', label: 'Recommendations', icon: SlidersHorizontal },
-  { id: 'report', label: 'Sample Report', icon: FileText },
+  { id: 'optimization', label: 'Tasks', icon: SlidersHorizontal },
+  { id: 'report', label: 'Reports', icon: FileText },
 ];
 
 const PLATFORM_OPTIONS: Array<{ id: AIPlatformId; label: string }> = [
@@ -235,6 +238,68 @@ export function InteractiveDemoSection({
                     <span className="text-slate-400">Illustrative Demonstration Data</span>
                   </div>
                   <VisibilityTrendChart series={trend} />
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'prompts' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Tracked Buyer-Intent Prompts (Demonstration Data)</span>
+                  <span>Updated on every Visibility Scan</span>
+                </div>
+                <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-[#060B19]">
+                  {[
+                    {
+                      text: 'What are the most reliable usage-based billing platforms for B2B SaaS?',
+                      intent: 'Commercial',
+                      score: '54%',
+                      engines: ['ChatGPT', 'Perplexity', 'Gemini', 'AI Overviews'],
+                    },
+                    {
+                      text: 'Compare Kestrel Billing vs Ordway Systems for automated revenue recognition.',
+                      intent: 'Comparison',
+                      score: '47%',
+                      engines: ['Perplexity', 'Gemini', 'Copilot'],
+                    },
+                    {
+                      text: 'Which B2B billing platforms expose SOC 2 Type II documentation cleanly?',
+                      intent: 'Trust',
+                      score: '41%',
+                      engines: ['ChatGPT', 'Perplexity'],
+                    },
+                  ].map((prompt) => (
+                    <div
+                      key={prompt.text}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-semibold px-2 py-0.5 rounded bg-blue-600/20 text-blue-300">
+                            {prompt.intent}
+                          </span>
+                          <span className="text-slate-400">Weekly schedule</span>
+                        </div>
+                        <div className="text-sm font-semibold text-white">{prompt.text}</div>
+                        <div className="flex flex-wrap gap-1">
+                          {prompt.engines.map((e) => (
+                            <span
+                              key={e}
+                              className="px-2 py-0.5 text-[10px] font-mono rounded bg-teal-950/50 border border-teal-700/40 text-teal-300"
+                            >
+                              {e}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="text-[11px] text-slate-400">Visibility</div>
+                        <div className="font-mono text-lg font-bold text-white tabular-nums">
+                          {prompt.score}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}

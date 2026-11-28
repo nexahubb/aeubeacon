@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS public.autonomous_agents (
   responsibilities TEXT NOT NULL CHECK (char_length(trim(responsibilities)) BETWEEN 5 AND 1000),
   assigned_tasks JSONB NOT NULL DEFAULT '[]'::jsonb,
   permission_level INTEGER NOT NULL DEFAULT 3 CHECK (permission_level BETWEEN 1 AND 4),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'stopped')),
   schedule_interval TEXT NOT NULL DEFAULT '15m' CHECK (schedule_interval IN ('15m', 'hourly', 'daily')),
   last_run_at TIMESTAMPTZ,
   next_run_at TIMESTAMPTZ DEFAULT NOW(),
@@ -123,8 +123,17 @@ FROM (
     (
       'CTO',
       'CTO Agent — Infra & AEO Engine',
-      'Audits live AEO crawls and stalled jobs across all workspaces, verifies JSON-LD schema and latency telemetry, and auto-retries stalled jobs at Level 3+.',
+      'Handles every technical problem and platform maintenance task across workspaces: audits live AEO crawls and stalled jobs, tracks telemetry errors, verifies JSON-LD/canonical readiness, and auto-retries failed pipelines at Level 3+.',
       '[
+        {
+          "id": "cto-technical-maintenance",
+          "title": "Handle every technical problem & platform maintenance",
+          "instruction": "Monitor telemetry error events, stalled AEO pipelines, crawler blocks, and high-severity blockers across all workspaces and execute safe automated remediation at Level 3+.",
+          "target_metric": "technicalMaintenance",
+          "auto_fix_enabled": true,
+          "active": true,
+          "created_at": "2026-01-01T00:00:00.000Z"
+        },
         {
           "id": "cto-retry-stalled-audits",
           "title": "Recover stalled or missed customer AEO audits",

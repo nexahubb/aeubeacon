@@ -49,22 +49,22 @@ export function CapabilitiesSuite({
                 Measure how often AI platforms mention and recommend your brand.
               </h2>
               <p className="text-base text-slate-600 leading-relaxed">
-                Track brand mentions, primary recommendation rates, and multi-month visibility
-                trends across 8 leading LLMs—ChatGPT, Perplexity, Claude, Gemini, AI Overviews,
-                Copilot, Grok, and DeepSeek—from one unified baseline.
+                Configure your domain, industry, and buyer prompts, then measure brand mentions,
+                top recommendation rates, and visibility history across up to 8 AI engines—ChatGPT,
+                Perplexity, Claude, Gemini, AI Overviews, Copilot, Grok, and DeepSeek.
               </p>
               <div className="space-y-2.5 text-sm text-slate-700 pt-1">
                 <div className="flex items-center gap-2.5">
                   <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
-                  <span>Distinguish casual brand mentions from top recommendations</span>
+                  <span>Guided Workspace Setup for domain, competitors, and buyer prompts</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
-                  <span>Compare platform-by-platform coverage side by side</span>
+                  <span>Compare engine-by-engine coverage side by side</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
-                  <span>Review historical prompt trends without spreadsheet assembly</span>
+                  <span>Track live visibility history without manual spreadsheets</span>
                 </div>
               </div>
               <div className="pt-2">
@@ -331,19 +331,20 @@ export function CapabilitiesSuite({
                 Audit technical readiness, structured data, and answer clarity.
               </h2>
               <p className="text-base text-slate-600 leading-relaxed">
-                Start with a free website audit to pinpoint why AI bots miss your key product
-                pages—from blocked retrieval crawlers to missing JSON-LD entities—then unlock
-                automated schema templates, weekly 500-page re-crawls, and citation tracking from
-                just $38/mo.
+                Start with a live free Website AEO Audit inspecting production{' '}
+                <span className="font-mono text-xs">/robots.txt</span> AI crawler rules, JSON-LD
+                structured data, canonical consistency, and{' '}
+                <span className="font-mono text-xs">/sitemap.xml</span>—every flagged issue creates
+                a structured fix inside your workspace Tasks pipeline.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-700 pt-1">
                 <div className="p-3 bg-white border border-slate-200 rounded-lg">
-                  <div className="font-semibold text-slate-900">Free Audit Preview</div>
-                  <div className="text-slate-500 mt-0.5">Crawler access, schema &amp; HTML checks</div>
+                  <div className="font-semibold text-slate-900">Free Live Audit</div>
+                  <div className="text-slate-500 mt-0.5">Live robots.txt, JSON-LD &amp; HTML checks</div>
                 </div>
                 <div className="p-3 bg-white border border-slate-200 rounded-lg">
                   <div className="font-semibold text-slate-900">Full Workspace ($38/mo)</div>
-                  <div className="text-slate-500 mt-0.5">500 pages/wk, fixes &amp; 8-LLM tracking</div>
+                  <div className="text-slate-500 mt-0.5">8-LLM scans, Tasks pipeline &amp; CSV reports</div>
                 </div>
               </div>
               <div className="pt-2 flex flex-wrap items-center gap-3">
@@ -404,19 +405,19 @@ export function CapabilitiesSuite({
 
           {/* Section 8 — Optimization Centre & Section 9 — Reporting */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 pt-6 border-t border-slate-200">
-            {/* Optimization Centre */}
+            {/* Optimization Tasks */}
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-blue-700">
                   <Layers className="w-4 h-4" />
-                  <span>Optimization Centre</span>
+                  <span>Tasks Pipeline</span>
                 </div>
                 <h3 className="font-display text-2xl font-bold text-slate-950">
-                  Turn audit findings into verifiable actions.
+                  Turn audit findings into verifiable tasks.
                 </h3>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Every detected gap becomes a structured task with target page, implementation
-                  steps, and post-completion verification.
+                  Every detected gap becomes a structured task moving cleanly from Detected through
+                  Reviewed, Approved, Completed, and Verified.
                 </p>
               </div>
               <div className="divide-y divide-slate-100 border-t border-slate-100">
@@ -436,19 +437,19 @@ export function CapabilitiesSuite({
               </div>
             </div>
 
-            {/* Reporting & Analytics */}
+            {/* Reporting & Exports */}
             <div className="bg-[#0B1224] text-slate-100 border border-slate-800 rounded-xl p-6 space-y-5">
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-teal-400">
                   <ShieldCheck className="w-4 h-4" />
-                  <span>Reporting &amp; Analytics</span>
+                  <span>Reports &amp; CSV Exports</span>
                 </div>
                 <h3 className="font-display text-2xl font-bold text-white">
-                  Executive reports with period-over-period clarity.
+                  Live executive summaries with instant CSV export.
                 </h3>
                 <p className="text-sm text-slate-300 leading-relaxed">
-                  Share visibility trends, platform comparisons, completed optimizations, and
-                  citation gains across stakeholders or client accounts.
+                  Combine AI visibility snapshots, prompt outcomes, competitor share, and verified
+                  tasks into downloadable CSV reports saved in your workspace.
                 </p>
               </div>
 

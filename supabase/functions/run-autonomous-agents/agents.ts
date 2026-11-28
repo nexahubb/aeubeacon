@@ -1,5 +1,5 @@
 export type AgentPermissionLevel = 1 | 2 | 3 | 4;
-export type AgentStatus = 'active' | 'paused';
+export type AgentStatus = 'active' | 'paused' | 'stopped';
 export type AgentScheduleInterval = '15m' | 'hourly' | 'daily';
 export type AgentRunStatus = 'success' | 'warning' | 'action_taken' | 'error';
 
@@ -320,6 +320,12 @@ function evaluateAssignedTasks(params: {
   const unactivatedCount = params.snapshot.workspaces.filter(
     (w) => w.audit_runs_used_month === 0 && (promptsByWs.get(w.id) ?? 0) === 0
   ).length;
+  const telemetryErrorEvents = params.snapshot.analyticsEvents.filter((ev) => {
+    const lower = ev.event_name.toLowerCase();
+    return lower.includes('error') || lower.includes('fail');
+  }).length;
+  const technicalMaintenanceCount =
+    telemetryErrorEvents + stalledWs.length + highSeverityCount + detectedTasks.length;
 
   const executed: AgentExecutedTaskResult[] = [];
   const extraActions: AgentActionItem[] = [];
@@ -332,6 +338,8 @@ function evaluateAssignedTasks(params: {
     const observed =
       rawVal !== undefined && rawVal !== null
         ? String(rawVal)
+        : scope === 'technicalMaintenance'
+        ? String(technicalMaintenanceCount)
         : scope === 'stalledAudits'
         ? String(stalledWs.length)
         : scope === 'planEntitlementMismatches'
@@ -353,7 +361,30 @@ function evaluateAssignedTasks(params: {
 
     const canAutoFix = task.auto_fix_enabled && params.permissionLevel >= 3;
 
-    if (scope === 'stalledAudits') {
+    if (scope === 'technicalMaintenance') {
+      const fixableCount = stalledWs.length + detectedTasks.length;
+      if (fixableCount > 0 && canAutoFix) {
+        for (const w of stalledWs) {
+          if (!params.remediationPlan.stalledWorkspaceIds.includes(w.id)) {
+            params.remediationPlan.stalledWorkspaceIds.push(w.id);
+          }
+        }
+        for (const dt of detectedTasks.slice(0, 10)) {
+          if (!params.remediationPlan.promoteDetectedTaskIds.includes(dt.id)) {
+            params.remediationPlan.promoteDetectedTaskIds.push(dt.id);
+          }
+        }
+        status = 'auto_fixed';
+        triggeredAutoFix = true;
+        summary = `Handled ${stalledWs.length} stalled audit(s), promoted ${Math.min(10, detectedTasks.length)} unresolved task(s), and audited ${telemetryErrorEvents} error event(s) / ${highSeverityCount} High finding(s).`;
+      } else if (technicalMaintenanceCount > 0) {
+        status = 'attention';
+        flaggedAttention = true;
+        summary = `Detected ${technicalMaintenanceCount} technical maintenance item(s): ${telemetryErrorEvents} error event(s), ${stalledWs.length} stalled audit(s), ${highSeverityCount} High finding(s).`;
+      } else {
+        summary = 'Platform maintenance clear: zero error events, stalled audits, or High technical blockers.';
+      }
+    } else if (scope === 'stalledAudits') {
       if (stalledWs.length > 0 && canAutoFix) {
         for (const w of stalledWs) {
           if (!params.remediationPlan.stalledWorkspaceIds.includes(w.id)) {
@@ -507,9 +538,15 @@ export function analyzeExecutiveAgent(
         ? Math.round(lcpValues.reduce((acc, n) => acc + n, 0) / lcpValues.length)
         : null;
 
+    const technicalMaintenanceCount =
+      telemetryErrorEvents + stalledWorkspaces.length + highFindings.length + detectedHighTasks.length;
+
     const actions: AgentActionItem[] = [];
     let runStatus: AgentRunStatus =
-      stalledWorkspaces.length > 0 || highFindings.length > 0 || (avgLcpMs !== null && avgLcpMs > 3000)
+      stalledWorkspaces.length > 0 ||
+      highFindings.length > 0 ||
+      telemetryErrorEvents > 0 ||
+      (avgLcpMs !== null && avgLcpMs > 3000)
         ? 'warning'
         : 'success';
 
@@ -548,6 +585,14 @@ export function analyzeExecutiveAgent(
       }
     }
 
+    if (telemetryErrorEvents > 0) {
+      actions.push({
+        kind: 'recommendation',
+        title: `Investigate ${telemetryErrorEvents} platform telemetry error/failure event(s)`,
+        detail: 'CTO maintenance check flagged client or pipeline error telemetry for triage.',
+      });
+    }
+
     if (avgLcpMs !== null && avgLcpMs > 2500) {
       actions.push({
         kind: 'recommendation',
@@ -559,7 +604,7 @@ export function analyzeExecutiveAgent(
     if (actions.length === 0) {
       actions.push({
         kind: 'recommendation',
-        title: 'Infrastructure & AEO audit pipeline nominal',
+        title: 'Technical maintenance & AEO audit pipeline nominal',
         detail: `${activeWorkspaces.length} active workspace(s), ${snapshot.auditFindings.length} logged finding(s), and ${telemetryErrorEvents} logged error event(s).`,
       });
     }
@@ -575,8 +620,9 @@ export function analyzeExecutiveAgent(
         detectedHighTasks: detectedHighTasks.length,
         avgLcpMs,
         telemetryErrorEvents,
+        technicalMaintenance: technicalMaintenanceCount,
       },
-      findings_summary: `CTO checked ${snapshot.workspaces.length} workspace(s) (${activeWorkspaces.length} active, ${stalledWorkspaces.length} stalled), ${highFindings.length} high-severity AEO finding(s), and ${lcpValues.length} LCP telemetry sample(s)${avgLcpMs !== null ? ` (avg ${avgLcpMs}ms)` : ''}.`,
+      findings_summary: `CTO ran maintenance check across ${snapshot.workspaces.length} workspace(s) (${activeWorkspaces.length} active, ${stalledWorkspaces.length} stalled), ${highFindings.length} high-severity AEO finding(s), ${telemetryErrorEvents} error event(s), and ${lcpValues.length} LCP sample(s)${avgLcpMs !== null ? ` (avg ${avgLcpMs}ms)` : ''}.`,
       recommended_or_taken_actions: actions,
       remediationPlan,
     };

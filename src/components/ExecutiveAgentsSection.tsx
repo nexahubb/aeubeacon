@@ -3,6 +3,7 @@ import {
   Bot,
   Play,
   Pause,
+  Square,
   Plus,
   RefreshCw,
   Trash2,
@@ -14,6 +15,7 @@ import {
   X,
   Database,
   ListChecks,
+  Sliders,
 } from 'lucide-react';
 import { callAdminConsole, runAutonomousAgents } from '../lib/supabaseApi';
 import type {
@@ -22,6 +24,7 @@ import type {
   AgentPermissionLevel,
   AgentRunStatus,
   AgentScheduleInterval,
+  AgentStatus,
   AutonomousAgent,
 } from '../types/admin';
 
@@ -47,8 +50,8 @@ const PERMISSION_META: Record<
   },
   3: {
     short: 'L3 · Auto-Remediate',
-    guardrail: 'Retries stalled audits, triages High tasks, syncs paid tiers.',
     title: 'Level 3 — Safe Auto-Remediation',
+    guardrail: 'Retries stalled audits, triages High tasks, fixes errors & syncs paid tiers.',
   },
   4: {
     short: 'L4 · Autonomous Ops',
@@ -58,6 +61,10 @@ const PERMISSION_META: Record<
 };
 
 const TARGET_METRIC_OPTIONS = [
+  {
+    value: 'technicalMaintenance',
+    label: 'All Technical Problems & Platform Maintenance (technicalMaintenance)',
+  },
   { value: 'stalledAudits', label: 'Stalled / Errored Audits (stalledAudits)' },
   { value: 'highSeverityFindings', label: 'High-Severity Schema Blockers (highSeverityFindings)' },
   { value: 'planEntitlementMismatches', label: 'Paddle Tier Sync Mismatches (planEntitlementMismatches)' },
@@ -72,10 +79,34 @@ const TARGET_METRIC_OPTIONS = [
   { value: 'activeWorkspaces', label: 'Active Workspaces (activeWorkspaces)' },
 ];
 
+const STATUS_DISPLAY: Record<
+  AgentStatus,
+  { label: string; dotClass: string; textClass: string; borderClass: string }
+> = {
+  active: {
+    label: 'Active',
+    dotClass: 'bg-emerald-400',
+    textClass: 'text-emerald-300',
+    borderClass: 'border-emerald-500/30',
+  },
+  paused: {
+    label: 'Paused',
+    dotClass: 'bg-amber-400',
+    textClass: 'text-amber-300',
+    borderClass: 'border-amber-500/30',
+  },
+  stopped: {
+    label: 'Stopped',
+    dotClass: 'bg-red-500',
+    textClass: 'text-red-300',
+    borderClass: 'border-red-500/30',
+  },
+};
+
 function formatDateShort(iso: string | null): string {
-  if (!iso) return 'Never run';
+  if (!iso) return 'Not yet run';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return 'Never run';
+  if (Number.isNaN(d.getTime())) return 'Not yet run';
   return d.toLocaleString(undefined, {
     month: 'short',
     day: 'numeric',
@@ -110,22 +141,26 @@ export function ExecutiveAgentsSection({
   const [runningAll, setRunningAll] = useState(false);
   const [runningAgentId, setRunningAgentId] = useState<string | null>(null);
   const [updatingAgentId, setUpdatingAgentId] = useState<string | null>(null);
+
+  // Clean modal for managing an official's tasks, mandate, cadence, and guardrails
+  const [managingAgentId, setManagingAgentId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [responsibilitiesDraft, setResponsibilitiesDraft] = useState('');
+  const [savingResponsibilities, setSavingResponsibilities] = useState(false);
 
-  // Per-agent inline "+ Add Task" drawer state
-  const [addingTaskForAgentId, setAddingTaskForAgentId] = useState<string | null>(null);
+  // Add task inside Manage Official modal
   const [taskTitle, setTaskTitle] = useState('');
   const [taskInstruction, setTaskInstruction] = useState('');
-  const [taskTargetMetric, setTaskTargetMetric] = useState('stalledAudits');
+  const [taskTargetMetric, setTaskTargetMetric] = useState('technicalMaintenance');
   const [taskAutoFix, setTaskAutoFix] = useState(true);
-  const [savingTaskForId, setSavingTaskForId] = useState<string | null>(null);
+  const [savingTask, setSavingTask] = useState(false);
 
   // Briefings filter state
   const [logRoleFilter, setLogRoleFilter] = useState<string>('ALL');
   const [logStatusFilter, setLogStatusFilter] = useState<'all' | AgentRunStatus>('all');
 
-  // Hire / Create New Official modal state
+  // Create New Official modal state
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [roleCode, setRoleCode] = useState('');
   const [agentName, setAgentName] = useState('');
@@ -134,7 +169,7 @@ export function ExecutiveAgentsSection({
   const [scheduleInterval, setScheduleInterval] = useState<AgentScheduleInterval>('15m');
   const [initialTaskTitle, setInitialTaskTitle] = useState('');
   const [initialTaskInstruction, setInitialTaskInstruction] = useState('');
-  const [initialTaskMetric, setInitialTaskMetric] = useState('activeWorkspaces');
+  const [initialTaskMetric, setInitialTaskMetric] = useState('technicalMaintenance');
   const [initialTaskAutoFix, setInitialTaskAutoFix] = useState(true);
   const [creating, setCreating] = useState(false);
 
@@ -147,7 +182,7 @@ export function ExecutiveAgentsSection({
         logs?: AgentExecutionLog[];
       }>('agents-list');
       if (res.error || !res.data) {
-        const msg = res.error || 'Unable to load executive agents.';
+        const msg = res.error || 'Unable to load executive officials.';
         if (
           msg.toLowerCase().includes('autonomous_agents') ||
           msg.toLowerCase().includes('0009') ||
@@ -164,7 +199,7 @@ export function ExecutiveAgentsSection({
       setAgents(res.data.agents ?? []);
       setLogs(res.data.logs ?? []);
     } catch {
-      onError('Unable to load Executive AI Agents from Supabase.');
+      onError('Unable to load Executive Officials from Supabase.');
     } finally {
       setLoading(false);
     }
@@ -174,8 +209,20 @@ export function ExecutiveAgentsSection({
     void loadAgentsData();
   }, [loadAgentsData]);
 
-  const handleToggleStatus = async (agent: AutonomousAgent) => {
-    const nextStatus = agent.status === 'active' ? 'paused' : 'active';
+  const managingAgent = agents.find((a) => a.id === managingAgentId) ?? null;
+
+  const handleOpenManageModal = (agent: AutonomousAgent) => {
+    setManagingAgentId(agent.id);
+    setResponsibilitiesDraft(agent.responsibilities);
+    setConfirmDeleteId(null);
+    setTaskTitle('');
+    setTaskInstruction('');
+    setTaskTargetMetric(agent.role_code === 'CTO' ? 'technicalMaintenance' : 'activeWorkspaces');
+    setTaskAutoFix(true);
+  };
+
+  const handleUpdateStatus = async (agent: AutonomousAgent, nextStatus: AgentStatus) => {
+    if (agent.status === nextStatus) return;
     setUpdatingAgentId(agent.id);
     onError('');
     try {
@@ -184,15 +231,13 @@ export function ExecutiveAgentsSection({
         status: nextStatus,
       });
       if (res.error || !res.data?.agent) {
-        onError(res.error || 'Failed to update agent status.');
+        onError(res.error || 'Failed to update official status.');
         return;
       }
       setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
-      onNotice(
-        `${agent.role_code} (${agent.name}) is now ${nextStatus === 'active' ? 'Active' : 'Paused'}.`
-      );
+      onNotice(`${agent.role_code} (${agent.name}) is now ${STATUS_DISPLAY[nextStatus].label}.`);
     } catch {
-      onError('Network error updating agent status.');
+      onError('Network error updating official status.');
     } finally {
       setUpdatingAgentId(null);
     }
@@ -211,13 +256,13 @@ export function ExecutiveAgentsSection({
         permissionLevel: nextLevel,
       });
       if (res.error || !res.data?.agent) {
-        onError(res.error || 'Failed to update agent permission level.');
+        onError(res.error || 'Failed to update permission level.');
         return;
       }
       setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
       onNotice(`${agent.role_code} permission set to ${PERMISSION_META[nextLevel].short}.`);
     } catch {
-      onError('Network error updating agent permission level.');
+      onError('Network error updating permission level.');
     } finally {
       setUpdatingAgentId(null);
     }
@@ -236,103 +281,87 @@ export function ExecutiveAgentsSection({
         scheduleInterval: nextInterval,
       });
       if (res.error || !res.data?.agent) {
-        onError(res.error || 'Failed to update agent cadence.');
+        onError(res.error || 'Failed to update run cadence.');
         return;
       }
       setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
-      onNotice(`${agent.role_code} cadence updated to ${nextInterval}.`);
+      onNotice(`${agent.role_code} cadence set to ${nextInterval}.`);
     } catch {
-      onError('Network error updating agent cadence.');
+      onError('Network error updating cadence.');
     } finally {
       setUpdatingAgentId(null);
     }
   };
 
-  const persistAssignedTasks = async (
-    agent: AutonomousAgent,
-    nextTasks: AgentAssignedTask[],
-    successMsg: string
-  ) => {
-    setSavingTaskForId(agent.id);
+  const handleSaveResponsibilities = async (agent: AutonomousAgent) => {
+    const clean = responsibilitiesDraft.trim();
+    if (!clean) {
+      onError('Enter responsibilities for this official.');
+      return;
+    }
+    setSavingResponsibilities(true);
     onError('');
     try {
       const res = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-update', {
         id: agent.id,
-        assignedTasks: nextTasks,
+        responsibilities: clean,
       });
       if (res.error || !res.data?.agent) {
-        onError(res.error || 'Failed to update agent tasks.');
-        return false;
+        onError(res.error || 'Failed to save mandate.');
+        return;
       }
       setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
-      onNotice(successMsg);
-      return true;
+      onNotice(`${agent.role_code} working mandate updated.`);
     } catch {
-      onError('Network error saving agent tasks.');
-      return false;
+      onError('Network error saving mandate.');
     } finally {
-      setSavingTaskForId(null);
+      setSavingResponsibilities(false);
     }
   };
 
-  const handleAddTaskSubmit = async (e: React.FormEvent, agent: AutonomousAgent) => {
-    e.preventDefault();
-    if (!taskTitle.trim() || !taskInstruction.trim()) return;
-    const newTask: AgentAssignedTask = {
-      id: `${agent.role_code.toLowerCase()}-${Date.now()}`,
-      title: taskTitle.trim(),
-      instruction: taskInstruction.trim(),
-      target_metric: taskTargetMetric,
-      auto_fix_enabled: taskAutoFix,
-      active: true,
-      created_at: new Date().toISOString(),
-    };
-    const nextTasks = [...(agent.assigned_tasks ?? []), newTask];
-    const ok = await persistAssignedTasks(
-      agent,
-      nextTasks,
-      `Assigned task "${newTask.title}" to ${agent.role_code}.`
-    );
-    if (ok) {
-      setAddingTaskForAgentId(null);
-      setTaskTitle('');
-      setTaskInstruction('');
-      setTaskTargetMetric('stalledAudits');
-      setTaskAutoFix(true);
-    }
-  };
-
-  const handleToggleTaskActive = async (agent: AutonomousAgent, taskId: string) => {
-    const nextTasks = (agent.assigned_tasks ?? []).map((t) =>
-      t.id === taskId ? { ...t, active: !t.active } : t
-    );
-    const target = nextTasks.find((t) => t.id === taskId);
-    await persistAssignedTasks(
-      agent,
-      nextTasks,
-      `${agent.role_code} task "${target?.title ?? taskId}" ${target?.active ? 'activated' : 'paused'}.`
-    );
-  };
-
-  const handleDeleteTask = async (agent: AutonomousAgent, taskId: string) => {
-    const target = (agent.assigned_tasks ?? []).find((t) => t.id === taskId);
-    const nextTasks = (agent.assigned_tasks ?? []).filter((t) => t.id !== taskId);
-    await persistAssignedTasks(
-      agent,
-      nextTasks,
-      `Removed task "${target?.title ?? taskId}" from ${agent.role_code}.`
-    );
-  };
-
-  const handleRunAgent = async (agent?: AutonomousAgent) => {
+  const handleRunFleet = async () => {
+    setRunningAll(true);
     onError('');
-    if (agent) {
-      setRunningAgentId(agent.id);
-    } else {
-      setRunningAll(true);
-    }
     try {
-      const res = await runAutonomousAgents(agent?.id);
+      // Ensure any active officials execute immediately and prepare fleet readiness
+      const res = await runAutonomousAgents();
+      if (res.error) {
+        onError(res.error);
+        return;
+      }
+      const executed = res.data?.executed ?? res.data?.executedCount ?? 0;
+      await loadAgentsData();
+      if (onRefreshConsole) {
+        await onRefreshConsole();
+      }
+      onNotice(
+        executed > 0
+          ? `Operations running: executed ${executed} active official(s) on live workspace data. Active fleet is ready and waiting on schedule.`
+          : 'No Active officials queued. Set at least one official to Active (green) to run operations.'
+      );
+    } catch {
+      onError('Unable to run executive fleet.');
+    } finally {
+      setRunningAll(false);
+    }
+  };
+
+  const handleRunSingleAgent = async (agent: AutonomousAgent) => {
+    setRunningAgentId(agent.id);
+    onError('');
+    try {
+      // If paused or stopped, automatically activate it so clicking Run always executes cleanly
+      if (agent.status !== 'active') {
+        const activateRes = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-update', {
+          id: agent.id,
+          status: 'active',
+        });
+        if (activateRes.data?.agent) {
+          setAgents((prev) => prev.map((a) => (a.id === agent.id ? activateRes.data!.agent! : a)));
+        }
+      }
+
+      const res = await runAutonomousAgents(agent.id);
       if (res.error) {
         onError(res.error);
         return;
@@ -341,17 +370,89 @@ export function ExecutiveAgentsSection({
       if (onRefreshConsole) {
         await onRefreshConsole();
       }
-      const ranCount = res.data?.executed ?? res.data?.executedCount ?? 0;
-      onNotice(
-        agent
-          ? `${agent.role_code} completed live Supabase analysis and recorded briefing.`
-          : `Executed ${ranCount} active executive agent(s) on live Supabase data.`
-      );
+      onNotice(`${agent.role_code} (${agent.name}) completed run on live workspace data.`);
     } catch {
-      onError('Network error executing autonomous agent cycle.');
+      onError(`Unable to execute ${agent.role_code}.`);
     } finally {
       setRunningAgentId(null);
-      setRunningAll(false);
+    }
+  };
+
+  const handleAddTask = async (e: React.FormEvent, agent: AutonomousAgent) => {
+    e.preventDefault();
+    const cleanTitle = taskTitle.trim();
+    if (!cleanTitle) {
+      onError('Enter a clear task title.');
+      return;
+    }
+    setSavingTask(true);
+    onError('');
+    const newTask: AgentAssignedTask = {
+      id: `task-${Date.now().toString(36)}`,
+      title: cleanTitle,
+      instruction: taskInstruction.trim() || cleanTitle,
+      target_metric: taskTargetMetric,
+      auto_fix_enabled: taskAutoFix,
+      active: true,
+      created_at: new Date().toISOString(),
+    };
+    const nextTasks = [...(agent.assigned_tasks ?? []), newTask];
+    try {
+      const res = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-update', {
+        id: agent.id,
+        assignedTasks: nextTasks,
+      });
+      if (res.error || !res.data?.agent) {
+        onError(res.error || 'Failed to add task.');
+        return;
+      }
+      setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
+      setTaskTitle('');
+      setTaskInstruction('');
+      onNotice(`Assigned "${cleanTitle}" to ${agent.role_code}.`);
+    } catch {
+      onError('Network error saving task.');
+    } finally {
+      setSavingTask(false);
+    }
+  };
+
+  const handleToggleTask = async (agent: AutonomousAgent, taskId: string) => {
+    const nextTasks = (agent.assigned_tasks ?? []).map((t) =>
+      t.id === taskId ? { ...t, active: !t.active } : t
+    );
+    setUpdatingAgentId(agent.id);
+    try {
+      const res = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-update', {
+        id: agent.id,
+        assignedTasks: nextTasks,
+      });
+      if (res.data?.agent) {
+        setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
+      }
+    } catch {
+      onError('Failed to update task state.');
+    } finally {
+      setUpdatingAgentId(null);
+    }
+  };
+
+  const handleDeleteTask = async (agent: AutonomousAgent, taskId: string) => {
+    const nextTasks = (agent.assigned_tasks ?? []).filter((t) => t.id !== taskId);
+    setUpdatingAgentId(agent.id);
+    try {
+      const res = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-update', {
+        id: agent.id,
+        assignedTasks: nextTasks,
+      });
+      if (res.data?.agent) {
+        setAgents((prev) => prev.map((a) => (a.id === agent.id ? res.data!.agent! : a)));
+        onNotice(`Removed task from ${agent.role_code}.`);
+      }
+    } catch {
+      onError('Failed to remove task.');
+    } finally {
+      setUpdatingAgentId(null);
     }
   };
 
@@ -359,17 +460,20 @@ export function ExecutiveAgentsSection({
     setDeletingId(agent.id);
     onError('');
     try {
-      const res = await callAdminConsole('agent-delete', { id: agent.id });
+      const res = await callAdminConsole<{ deleted?: boolean }>('agent-delete', {
+        id: agent.id,
+      });
       if (res.error) {
         onError(res.error);
         return;
       }
-      setConfirmDeleteId(null);
       setAgents((prev) => prev.filter((a) => a.id !== agent.id));
       setLogs((prev) => prev.filter((l) => l.agent_id !== agent.id));
-      onNotice(`Removed Executive AI Agent ${agent.role_code} (${agent.name}).`);
+      setConfirmDeleteId(null);
+      setManagingAgentId(null);
+      onNotice(`Removed ${agent.role_code} (${agent.name}).`);
     } catch {
-      onError('Network error removing agent.');
+      onError('Network error deleting official.');
     } finally {
       setDeletingId(null);
     }
@@ -377,37 +481,37 @@ export function ExecutiveAgentsSection({
 
   const handleCreateAgent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!roleCode.trim() || !agentName.trim() || !responsibilities.trim()) return;
+    if (!roleCode.trim() || !agentName.trim() || !responsibilities.trim()) {
+      onError('Role code, official name, and responsibilities are required.');
+      return;
+    }
     setCreating(true);
     onError('');
-
-    const cleanCode = roleCode.trim().toUpperCase();
-    const initialTasks: AgentAssignedTask[] =
-      initialTaskTitle.trim() && initialTaskInstruction.trim()
-        ? [
-            {
-              id: `${cleanCode.toLowerCase()}-${Date.now()}`,
-              title: initialTaskTitle.trim(),
-              instruction: initialTaskInstruction.trim(),
-              target_metric: initialTaskMetric,
-              auto_fix_enabled: initialTaskAutoFix,
-              active: true,
-              created_at: new Date().toISOString(),
-            },
-          ]
-        : [];
+    const initialTasks: AgentAssignedTask[] = initialTaskTitle.trim()
+      ? [
+          {
+            id: `task-${Date.now().toString(36)}`,
+            title: initialTaskTitle.trim(),
+            instruction: initialTaskInstruction.trim() || initialTaskTitle.trim(),
+            target_metric: initialTaskMetric,
+            auto_fix_enabled: initialTaskAutoFix,
+            active: true,
+            created_at: new Date().toISOString(),
+          },
+        ]
+      : [];
 
     try {
       const res = await callAdminConsole<{ agent?: AutonomousAgent }>('agent-create', {
-        roleCode: cleanCode,
+        roleCode: roleCode.trim().toUpperCase(),
         name: agentName.trim(),
         responsibilities: responsibilities.trim(),
-        assignedTasks: initialTasks,
         permissionLevel,
         scheduleInterval,
+        assignedTasks: initialTasks,
       });
       if (res.error || !res.data?.agent) {
-        onError(res.error || 'Failed to create Executive AI Official.');
+        onError(res.error || 'Failed to create executive official.');
         return;
       }
       setAgents((prev) => [...prev, res.data!.agent!]);
@@ -419,510 +523,334 @@ export function ExecutiveAgentsSection({
       setScheduleInterval('15m');
       setInitialTaskTitle('');
       setInitialTaskInstruction('');
-      setInitialTaskMetric('activeWorkspaces');
-      setInitialTaskAutoFix(true);
-      onNotice(
-        `Commissioned ${res.data.agent.role_code} (${res.data.agent.name}) at ${PERMISSION_META[res.data.agent.permission_level].short}.`
-      );
+      onNotice(`Appointed ${res.data.agent.role_code} (${res.data.agent.name}).`);
     } catch {
-      onError('Network error creating new Executive AI Official.');
+      onError('Network error creating official.');
     } finally {
       setCreating(false);
     }
   };
 
-  const agentById = new Map<string, AutonomousAgent>();
-  for (const ag of agents) {
-    agentById.set(ag.id, ag);
-  }
-
   const activeCount = agents.filter((a) => a.status === 'active').length;
-  const activeTaskCount = agents.reduce(
-    (sum, a) => sum + (a.assigned_tasks ?? []).filter((t) => t.active).length,
+  const pausedCount = agents.filter((a) => a.status === 'paused').length;
+  const stoppedCount = agents.filter((a) => a.status === 'stopped').length;
+  const totalAssignedTasks = agents.reduce(
+    (sum, a) => sum + (a.assigned_tasks?.filter((t) => t.active).length ?? 0),
     0
   );
-  const autoRemediationCount = agents.filter(
-    (a) => a.permission_level >= 3 && a.status === 'active'
-  ).length;
-  const latestLogTime = logs.length > 0 ? formatDateShort(logs[0].created_at) : 'No runs yet';
+  const latestLogTime = logs[0]?.created_at ?? null;
 
-  const filteredLogs = logs.filter((log) => {
-    const ag = agentById.get(log.agent_id);
-    if (logRoleFilter !== 'ALL' && ag?.role_code !== logRoleFilter) return false;
-    if (logStatusFilter !== 'all' && log.run_status !== logStatusFilter) return false;
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const filteredLogs = logs.filter((entry) => {
+    const ownerAgent = agentsById.get(entry.agent_id);
+    if (logRoleFilter !== 'ALL' && ownerAgent?.role_code !== logRoleFilter) {
+      return false;
+    }
+    if (logStatusFilter !== 'all' && entry.run_status !== logStatusFilter) {
+      return false;
+    }
     return true;
   });
 
   return (
     <div className="space-y-6">
-      {/* Header Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 text-xs font-semibold text-teal-300">
-            <Bot className="w-4 h-4 shrink-0" />
-            <span>Autonomous 24/7 Executive AI Fleet · Strictly Live Supabase Data</span>
+      {/* Top Operations Header */}
+      <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Bot className="w-4 h-4 text-teal-400" />
+            <h2 className="font-display text-lg font-bold text-white">
+              Executive Officials &amp; Operations
+            </h2>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] font-semibold rounded-md border border-teal-500/30 bg-teal-950/40 text-teal-300">
+              <Database className="w-3 h-3" />
+              <span>Live Data Only</span>
+            </span>
           </div>
-          <h2 className="font-display text-xl font-bold text-white">
-            Executive AI Command Center
-          </h2>
-          <p className="text-xs text-slate-400">
-            Supervise executive officials, assign unlimited custom tasks, calibrate L1–L4 autonomy guardrails, and review live SLA remediation logs.
+          <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
+            View each official&rsquo;s status, what they are doing now, and what is queued next. Click{' '}
+            <strong className="text-white">Run</strong> to execute and keep the entire active operation
+            ready on live Supabase metrics.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void loadAgentsData()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-[#0B1224] hover:bg-[#111A36] border border-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleRunAgent()}
-            disabled={runningAll || activeCount === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-teal-100 bg-teal-700 hover:bg-teal-600 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={handleRunFleet}
+            disabled={runningAll || loading || agents.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shadow-sm"
           >
             {runningAll ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <Play className="w-3.5 h-3.5" />
             )}
-            <span>{runningAll ? 'Running Active Fleet...' : `Run All Active (${activeCount})`}</span>
+            <span>{runningAll ? 'Running Fleet...' : 'Run'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#111A36] hover:bg-[#19264B] border border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Hire / Create New Official</span>
+            <Plus className="w-3.5 h-3.5 text-teal-400" />
+            <span>New Official</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void loadAgentsData()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-[#060B19] hover:bg-[#111A36] border border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
           </button>
         </div>
       </div>
 
-      {/* 4-Column Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
-          <div className="text-xs text-slate-400">Executive Officials</div>
-          <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">
-            {agents.length}
-          </div>
-          <div className="text-[11px] text-teal-400 mt-0.5 tabular-nums">
-            {activeCount} Active · {agents.length - activeCount} Paused
-          </div>
-        </div>
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
-          <div className="text-xs text-slate-400">Active Custom Tasks</div>
-          <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">
-            {activeTaskCount}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-            {autoRemediationCount} official(s) at L3+ auto-fix
-          </div>
-        </div>
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
-          <div className="text-xs text-slate-400">Briefings Logged</div>
-          <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">
-            {logs.length}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-0.5">Live SQL &amp; SLA verification</div>
-        </div>
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-4">
-          <div className="text-xs text-slate-400">Latest Execution</div>
-          <div className="font-mono text-base sm:text-lg font-bold text-white mt-1.5 tabular-nums truncate">
-            {latestLogTime}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-0.5">24/7 pg_cron + on-demand</div>
-        </div>
-      </div>
-
-      {/* Migration Notice State */}
       {setupRequiredMsg && (
-        <div className="rounded-xl bg-[#0B1224] border border-amber-500/40 p-5 flex items-start gap-3">
-          <Database className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-          <div className="space-y-1 text-xs">
-            <div className="font-semibold text-amber-200">
-              Apply Database Migration 0009 to Initialize Executive Agents
-            </div>
-            <p className="text-slate-300 leading-relaxed">
-              Run <span className="font-mono text-white">supabase/migrations/0009_autonomous_agents.sql</span> in your Supabase SQL Editor and deploy <span className="font-mono text-white">run-autonomous-agents</span> and <span className="font-mono text-white">admin-console</span> (<span className="font-mono">--no-verify-jwt</span>) to seed your 5 core CTO, CFO, CMO, CPO, and COO officials at Level 3 with 15-minute autonomous tasks.
+        <div className="rounded-xl bg-amber-950/40 border border-amber-600/50 p-4 flex items-start gap-3 text-xs text-amber-100">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-semibold text-amber-200">Database Migration Needed</div>
+            <p className="text-amber-100/90 leading-relaxed">
+              Run <span className="font-mono text-white">0009_autonomous_agents.sql</span> and{' '}
+              <span className="font-mono text-white">0010_workspace_execution_schema.sql</span> in your
+              Supabase SQL Editor to initialize your Executive Officials and logs.
             </p>
-            <p className="font-mono text-[11px] text-amber-300/90 pt-1">{setupRequiredMsg}</p>
           </div>
         </div>
       )}
 
-      {/* Agent Roster Grid */}
-      {loading && agents.length === 0 ? (
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 py-14 flex items-center justify-center gap-3 text-xs text-slate-400">
-          <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
-          <span>Loading executive agents &amp; audit telemetry...</span>
+      {/* Simple Fleet Status Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-3.5 flex items-center justify-between">
+          <div>
+            <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              <span>Active</span>
+            </div>
+            <div className="font-mono text-xl font-bold text-white mt-0.5 tabular-nums">
+              {activeCount}
+            </div>
+          </div>
         </div>
-      ) : agents.length === 0 && !setupRequiredMsg ? (
-        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-8 text-center space-y-3">
-          <div className="text-sm font-semibold text-white">No Executive AI Officials Configured</div>
-          <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Commission a new specialist official to continuously analyze live Supabase workspace, subscription, and visibility data.
-          </p>
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Hire / Create New Official</span>
-          </button>
+
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-3.5 flex items-center justify-between">
+          <div>
+            <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-amber-400" />
+              <span>Paused</span>
+            </div>
+            <div className="font-mono text-xl font-bold text-white mt-0.5 tabular-nums">
+              {pausedCount}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-3.5 flex items-center justify-between">
+          <div>
+            <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-red-500" />
+              <span>Stopped</span>
+            </div>
+            <div className="font-mono text-xl font-bold text-white mt-0.5 tabular-nums">
+              {stoppedCount}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-3.5">
+          <div className="text-[11px] text-slate-400">Active Tasks</div>
+          <div className="font-mono text-xl font-bold text-teal-300 mt-0.5 tabular-nums">
+            {totalAssignedTasks}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-3.5 col-span-2 sm:col-span-1">
+          <div className="text-[11px] text-slate-400">Last Fleet Run</div>
+          <div className="text-xs font-mono font-semibold text-white mt-1.5 truncate">
+            {formatDateShort(latestLogTime)}
+          </div>
+        </div>
+      </div>
+
+      {/* Compact, Uncluttered Official Summary Cards */}
+      {loading && agents.length === 0 ? (
+        <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-10 text-center text-xs text-slate-400">
+          <Loader2 className="w-5 h-5 animate-spin text-blue-400 mx-auto mb-2" />
+          Loading Executive Officials...
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {agents.map((agent) => {
-            const levelMeta = PERMISSION_META[agent.permission_level];
-            const tasks = agent.assigned_tasks ?? [];
-            const isAddingTask = addingTaskForAgentId === agent.id;
-            const isBusy =
-              runningAgentId === agent.id ||
-              updatingAgentId === agent.id ||
-              deletingId === agent.id ||
-              savingTaskForId === agent.id;
+            const latestLog = logs.find((l) => l.agent_id === agent.id) ?? null;
+            const statusInfo = STATUS_DISPLAY[agent.status] ?? STATUS_DISPLAY.active;
+            const activeTasks = (agent.assigned_tasks ?? []).filter((t) => t.active);
+            const isBusy = updatingAgentId === agent.id || runningAgentId === agent.id;
 
             return (
               <div
                 key={agent.id}
-                className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 flex flex-col justify-between gap-4"
+                className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 flex flex-col justify-between gap-4 hover:border-slate-700 transition-colors"
               >
-                <div className="space-y-4">
-                  {/* Top Row: Role & Actions */}
+                {/* Card Top: Role, Name, Colored Status Dot */}
+                <div className="space-y-3">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-mono font-bold text-teal-300">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 text-[11px] font-mono font-bold rounded bg-blue-600/20 text-blue-300 border border-blue-500/30">
                           {agent.role_code}
                         </span>
-                        <span className="text-slate-600">·</span>
-                        <span
-                          className={
-                            agent.status === 'active'
-                              ? 'text-teal-300 font-semibold'
-                              : 'text-slate-400 font-semibold'
-                          }
-                        >
-                          {agent.status === 'active' ? 'Active' : 'Paused'}
-                        </span>
-                        <span className="text-slate-600">·</span>
-                        <span
-                          className={`font-mono tabular-nums ${
-                            agent.permission_level >= 3 ? 'text-amber-300' : 'text-slate-400'
-                          }`}
-                        >
-                          {levelMeta.short}
-                        </span>
+                        <h3 className="font-display text-sm font-bold text-white truncate">
+                          {agent.name}
+                        </h3>
                       </div>
-                      <h3 className="font-display text-base font-bold text-white truncate">
-                        {agent.name}
-                      </h3>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                        <span className="font-mono text-teal-300">
+                          {PERMISSION_META[agent.permission_level]?.short ?? `L${agent.permission_level}`}
+                        </span>
+                        <span>·</span>
+                        <span>Runs every {agent.schedule_interval}</span>
+                        <span>·</span>
+                        <span>{activeTasks.length} active task(s)</span>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleToggleStatus(agent)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          agent.status === 'active'
-                            ? 'bg-[#060B19] text-amber-200 border-slate-700 hover:border-amber-500/60'
-                            : 'bg-teal-950/60 text-teal-200 border-teal-700/50 hover:bg-teal-900/60'
-                        }`}
-                      >
-                        {agent.status === 'active' ? (
-                          <>
-                            <Pause className="w-3 h-3" />
-                            <span>Pause</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="w-3 h-3" />
-                            <span>Activate</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleRunAgent(agent)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {runningAgentId === agent.id ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Play className="w-3 h-3" />
-                        )}
-                        <span>Run Now</span>
-                      </button>
+                    {/* Clear Status Dot Indicator */}
+                    <div
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#060B19] border text-xs font-semibold shrink-0 ${statusInfo.borderClass} ${statusInfo.textClass}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`w-2.5 h-2.5 rounded-full ${statusInfo.dotClass}`}
+                      />
+                      <span>{statusInfo.label}</span>
                     </div>
                   </div>
 
-                  {/* Mandate */}
-                  <p className="text-xs text-slate-300 leading-relaxed">{agent.responsibilities}</p>
-
-                  {/* Permission Level Calibration */}
-                  <div className="space-y-1.5 pt-3 border-t border-slate-800/80">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-slate-300">Autonomy Guardrail</span>
-                      <span className="text-slate-400">{levelMeta.title}</span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {([1, 2, 3, 4] as AgentPermissionLevel[]).map((lvl) => {
-                        const selected = agent.permission_level === lvl;
-                        return (
-                          <button
-                            key={lvl}
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handlePermissionChange(agent, lvl)}
-                            className={`py-1.5 px-2 text-[11px] font-mono font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
-                              selected
-                                ? lvl >= 3
-                                  ? 'bg-amber-600/20 text-amber-200 border-amber-500/60'
-                                  : 'bg-blue-600 text-white border-blue-500'
-                                : 'bg-[#060B19] text-slate-400 border-slate-800 hover:text-white hover:border-slate-700'
-                            }`}
-                          >
-                            L{lvl}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <p className="text-[11px] text-slate-400">{levelMeta.guardrail}</p>
-                  </div>
-
-                  {/* Assigned Operational Tasks */}
-                  <div className="space-y-2.5 pt-3 border-t border-slate-800/80">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                        <ListChecks className="w-3.5 h-3.5 text-teal-400" />
-                        <span>Assigned Tasks ({tasks.length})</span>
+                  {/* Easy-to-read Working Summary */}
+                  <div className="grid grid-cols-1 gap-2.5">
+                    <div className="rounded-lg bg-[#060B19] border border-slate-800/90 p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-teal-300 uppercase tracking-wide">
+                          Doing / Latest Result
+                        </span>
+                        <span className="font-mono text-slate-400">
+                          {formatDateShort(agent.last_run_at)}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          if (isAddingTask) {
-                            setAddingTaskForAgentId(null);
-                          } else {
-                            setAddingTaskForAgentId(agent.id);
-                            setTaskTitle('');
-                            setTaskInstruction('');
-                            setTaskTargetMetric(
-                              agent.role_code === 'CFO'
-                                ? 'planEntitlementMismatches'
-                                : agent.role_code === 'CTO'
-                                ? 'stalledAudits'
-                                : agent.role_code === 'CMO'
-                                ? 'unactivatedWorkspaces'
-                                : agent.role_code === 'CPO'
-                                ? 'tasksDetected'
-                                : 'nearQuotaWorkspaces'
-                            );
-                            setTaskAutoFix(true);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-teal-300 hover:text-teal-200 bg-[#060B19] border border-slate-700 hover:border-teal-500/50 rounded transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>{isAddingTask ? 'Close' : 'Add Task'}</span>
-                      </button>
+                      <p className="text-xs text-slate-200 leading-relaxed">
+                        {latestLog
+                          ? latestLog.findings_summary
+                          : agent.responsibilities}
+                      </p>
+                      {latestLog && (
+                        <p className="text-[11px] text-slate-400">
+                          Mandate: {agent.responsibilities}
+                        </p>
+                      )}
                     </div>
 
-                    {tasks.length === 0 ? (
-                      <div className="text-[11px] text-slate-500">
-                        No custom tasks assigned yet. Add a task to direct live workspace checks.
+                    <div className="rounded-lg bg-[#060B19] border border-slate-800/90 p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-blue-300 uppercase tracking-wide">
+                          Going To Do Next
+                        </span>
+                        <span className="font-mono text-slate-400">
+                          {agent.status === 'active'
+                            ? `Next: ${formatDateShort(agent.next_run_at)}`
+                            : agent.status === 'paused'
+                            ? 'Waiting (Paused)'
+                            : 'Halted (Stopped)'}
+                        </span>
                       </div>
-                    ) : (
-                      <div className="divide-y divide-slate-800/80">
-                        {tasks.map((task) => (
-                          <div
-                            key={task.id}
-                            className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-2 text-[11px]"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={
-                                    task.active
-                                      ? 'font-semibold text-white'
-                                      : 'font-semibold text-slate-500 line-through'
-                                  }
-                                >
-                                  {task.title}
-                                </span>
-                                <span className="text-slate-600">·</span>
-                                <span className="font-mono text-teal-400">
-                                  {task.target_metric}
-                                </span>
-                                {task.auto_fix_enabled && (
-                                  <>
-                                    <span className="text-slate-600">·</span>
-                                    <span className="font-mono text-amber-300">Auto-Fix</span>
-                                  </>
-                                )}
-                              </div>
-                              <p className="text-slate-400 leading-snug">{task.instruction}</p>
-                            </div>
-
-                            <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleToggleTaskActive(agent, task.id)}
-                                className={`px-2 py-0.5 text-[10px] font-semibold rounded border cursor-pointer ${
-                                  task.active
-                                    ? 'bg-teal-950/50 text-teal-300 border-teal-700/50'
-                                    : 'bg-[#060B19] text-slate-400 border-slate-700'
-                                }`}
-                              >
-                                {task.active ? 'On' : 'Off'}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Delete task ${task.title}`}
-                                disabled={isBusy}
-                                onClick={() => void handleDeleteTask(agent, task.id)}
-                                className="p-1 text-slate-500 hover:text-red-300 cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Inline "+ Add Task" Form */}
-                    {isAddingTask && (
-                      <form
-                        onSubmit={(e) => void handleAddTaskSubmit(e, agent)}
-                        className="pt-2.5 border-t border-slate-800 space-y-2.5 text-xs"
-                      >
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <input
-                            type="text"
-                            required
-                            maxLength={100}
-                            value={taskTitle}
-                            onChange={(e) => setTaskTitle(e.target.value)}
-                            placeholder="Task title (e.g., Retry stalled paid audits)"
-                            className="w-full px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded text-white"
-                          />
-                          <select
-                            aria-label="Target live metric scope"
-                            value={taskTargetMetric}
-                            onChange={(e) => setTaskTargetMetric(e.target.value)}
-                            className="w-full px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded text-white"
-                          >
-                            {TARGET_METRIC_OPTIONS.map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
+                      {activeTasks.length > 0 ? (
+                        <div className="text-xs text-slate-300 leading-relaxed">
+                          {activeTasks.map((t) => t.title).join(' · ')}
                         </div>
-
-                        <textarea
-                          required
-                          rows={2}
-                          maxLength={300}
-                          value={taskInstruction}
-                          onChange={(e) => setTaskInstruction(e.target.value)}
-                          placeholder="Goal & instruction grounded in real Supabase workspace tables..."
-                          className="w-full px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded text-white resize-none"
-                        />
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={taskAutoFix}
-                              onChange={(e) => setTaskAutoFix(e.target.checked)}
-                              className="rounded border-slate-700 bg-[#060B19]"
-                            />
-                            <span>Enable auto-remediation (when Agent is L3+)</span>
-                          </label>
-
-                          <button
-                            type="submit"
-                            disabled={savingTaskForId === agent.id}
-                            className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded cursor-pointer whitespace-nowrap"
-                          >
-                            {savingTaskForId === agent.id ? 'Saving...' : 'Save Task'}
-                          </button>
+                      ) : (
+                        <div className="text-xs text-slate-400">
+                          No active tasks assigned — add tasks under Tasks &amp; Settings.
                         </div>
-                      </form>
-                    )}
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                {/* Footer Controls: Schedule & Inline-Confirmed Remove */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800 text-[11px]">
-                  <div className="flex items-center gap-2 text-slate-400">
-                    <Clock className="w-3.5 h-3.5 shrink-0 text-slate-500" />
-                    <select
-                      aria-label={`Schedule cadence for ${agent.role_code}`}
-                      disabled={isBusy}
-                      value={agent.schedule_interval}
-                      onChange={(e) =>
-                        void handleScheduleChange(
-                          agent,
-                          e.target.value as AgentScheduleInterval
-                        )
-                      }
-                      className="px-2 py-1 text-[11px] font-mono bg-[#060B19] border border-slate-800 rounded text-slate-200"
-                    >
-                      <option value="15m">Every 15m</option>
-                      <option value="hourly">Hourly</option>
-                      <option value="daily">Daily</option>
-                    </select>
-                    <span className="text-slate-600">·</span>
-                    <span className="font-mono tabular-nums">
-                      Last: {formatDateShort(agent.last_run_at)}
-                    </span>
-                  </div>
-
-                  {confirmDeleteId === agent.id ? (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={deletingId === agent.id}
-                        onClick={() => void handleDeleteAgent(agent)}
-                        className="px-2.5 py-1 text-[11px] font-semibold bg-red-600 hover:bg-red-500 text-white rounded cursor-pointer whitespace-nowrap"
-                      >
-                        {deletingId === agent.id ? 'Removing...' : 'Confirm Remove'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="px-2 py-1 text-[11px] text-slate-300 bg-[#060B19] border border-slate-800 rounded cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
+                {/* Simple Bottom Controls: Run, Active/Pause/Stop Switcher, Tasks & Settings */}
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => setConfirmDeleteId(agent.id)}
-                      className="inline-flex items-center gap-1 text-red-400 hover:text-red-300 transition-colors cursor-pointer whitespace-nowrap"
+                      onClick={() => void handleRunSingleAgent(agent)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Remove</span>
+                      {runningAgentId === agent.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>{runningAgentId === agent.id ? 'Running...' : 'Run'}</span>
                     </button>
-                  )}
+
+                    <div className="inline-flex items-center bg-[#060B19] border border-slate-800 rounded-md p-0.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleUpdateStatus(agent, 'active')}
+                        title="Set Active"
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                          agent.status === 'active'
+                            ? 'bg-emerald-600/25 text-emerald-300'
+                            : 'text-slate-400 hover:text-emerald-300'
+                        }`}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                        <span>Active</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleUpdateStatus(agent, 'paused')}
+                        title="Pause Official"
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                          agent.status === 'paused'
+                            ? 'bg-amber-600/25 text-amber-300'
+                            : 'text-slate-400 hover:text-amber-300'
+                        }`}
+                      >
+                        <Pause className="w-3 h-3" />
+                        <span>Pause</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleUpdateStatus(agent, 'stopped')}
+                        title="Stop Official"
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                          agent.status === 'stopped'
+                            ? 'bg-red-600/25 text-red-300'
+                            : 'text-slate-400 hover:text-red-300'
+                        }`}
+                      >
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                        <span>Stop</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenManageModal(agent)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#060B19] hover:bg-[#111A36] border border-slate-700 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Sliders className="w-3.5 h-3.5 text-teal-400" />
+                    <span>Tasks &amp; Settings</span>
+                  </button>
                 </div>
               </div>
             );
@@ -930,21 +858,21 @@ export function ExecutiveAgentsSection({
         </div>
       )}
 
-      {/* Live 24/7 Autonomous Activity & Customer Value Feed */}
-      <div className="rounded-xl bg-[#0B1224] border border-slate-800 overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Live Operations Briefing Feed */}
+      <div className="rounded-xl bg-[#0B1224] border border-slate-800 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
           <div>
-            <h3 className="font-display text-base font-bold text-white">
-              Live 24/7 Autonomous Activity &amp; Customer Value Feed
+            <h3 className="font-display text-sm font-bold text-white">
+              Recent Official Activity &amp; Audit Log
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Immutable findings, live workspace counts, paid SLA verifications, and L3+ auto-remediations logged by your fleet.
+            <p className="text-xs text-slate-400">
+              Verified outputs and remediation actions computed from live Supabase data.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <select
-              aria-label="Filter briefings by executive role"
+              aria-label="Filter logs by official"
               value={logRoleFilter}
               onChange={(e) => setLogRoleFilter(e.target.value)}
               className="px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded-md text-slate-200"
@@ -958,133 +886,111 @@ export function ExecutiveAgentsSection({
             </select>
 
             <select
-              aria-label="Filter briefings by run status"
+              aria-label="Filter logs by status"
               value={logStatusFilter}
               onChange={(e) => setLogStatusFilter(e.target.value as 'all' | AgentRunStatus)}
               className="px-2.5 py-1.5 text-xs bg-[#060B19] border border-slate-700 rounded-md text-slate-200"
             >
               <option value="all">All Statuses</option>
               <option value="action_taken">Action Taken</option>
-              <option value="warning">Warning / Attention</option>
-              <option value="success">Nominal / Success</option>
+              <option value="warning">Attention / Warning</option>
+              <option value="success">Healthy</option>
               <option value="error">Error</option>
             </select>
           </div>
         </div>
 
         {filteredLogs.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-400">
-            No briefings match this filter yet. Click{' '}
-            <span className="text-white font-semibold">Run Now</span> on any Executive Agent to execute live SQL checks.
+          <div className="py-8 text-center text-xs text-slate-400">
+            No execution records yet. Click <strong className="text-white">Run</strong> above to run active
+            officials against your live database.
           </div>
         ) : (
-          <div className="divide-y divide-slate-800">
-            {filteredLogs.map((log) => {
-              const agent = agentById.get(log.agent_id);
-              const metricsEntries = Object.entries(log.metrics_analyzed ?? {}).slice(0, 6);
-              const tasksExecuted = Array.isArray(log.tasks_executed) ? log.tasks_executed : [];
+          <div className="space-y-3">
+            {filteredLogs.slice(0, 12).map((entry) => {
+              const ownerAgent = agentsById.get(entry.agent_id);
+              const metricsEntries = Object.entries(entry.metrics_analyzed ?? {}).slice(0, 6);
               return (
-                <div key={log.id} className="p-4 sm:p-5 space-y-3">
+                <div
+                  key={entry.id}
+                  className="rounded-lg bg-[#060B19] border border-slate-800/90 p-4 space-y-2.5"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-bold text-teal-300">
-                        {agent?.role_code ?? 'AGENT'}
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-bold text-blue-300">
+                        {ownerAgent?.role_code ?? 'OFFICIAL'}
                       </span>
-                      <span className="text-slate-600">·</span>
-                      <span className="font-semibold text-white">
-                        {agent?.name ?? 'Autonomous Official'}
+                      <span className="text-slate-300 font-medium">
+                        {ownerAgent?.name ?? 'Autonomous Official'}
                       </span>
-                      <span className="text-slate-600">·</span>
-                      {log.run_status === 'action_taken' ? (
-                        <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                          <span>Action Taken</span>
-                        </span>
-                      ) : log.run_status === 'warning' ? (
-                        <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                          <span>Needs Attention</span>
-                        </span>
-                      ) : log.run_status === 'error' ? (
-                        <span className="inline-flex items-center gap-1 text-red-400 font-semibold">
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                          <span>Execution Error</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-teal-300 font-semibold">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Nominal</span>
-                        </span>
-                      )}
                     </div>
-
-                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                      {formatDateShort(log.created_at)}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded font-semibold text-[11px] ${
+                          entry.run_status === 'action_taken'
+                            ? 'bg-teal-500/20 text-teal-300'
+                            : entry.run_status === 'warning'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : entry.run_status === 'error'
+                            ? 'bg-red-500/20 text-red-300'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {entry.run_status === 'action_taken'
+                          ? 'Auto-Fixed'
+                          : entry.run_status === 'warning'
+                          ? 'Needs Attention'
+                          : entry.run_status === 'error'
+                          ? 'Error'
+                          : 'Healthy'}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        {formatDateShort(entry.created_at)}
+                      </span>
+                    </div>
                   </div>
 
-                  <p className="text-xs text-slate-200 leading-relaxed">{log.findings_summary}</p>
+                  <p className="text-xs text-slate-200 leading-relaxed">{entry.findings_summary}</p>
 
                   {metricsEntries.length > 0 && (
-                    <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-[11px] font-mono tabular-nums text-slate-400">
-                      {metricsEntries.map(([key, val]) => (
-                        <div key={key}>
-                          <span className="text-slate-500">{humanizeMetricKey(key)}:</span>{' '}
-                          <span className="text-slate-200">{formatMetricValue(val)}</span>
-                        </div>
+                    <div className="flex flex-wrap gap-2">
+                      {metricsEntries.map(([k, v]) => (
+                        <span
+                          key={k}
+                          className="px-2 py-1 rounded bg-[#0B1224] border border-slate-800 text-[11px] text-slate-300 font-mono"
+                        >
+                          {humanizeMetricKey(k)}: <strong className="text-white">{formatMetricValue(v)}</strong>
+                        </span>
                       ))}
                     </div>
                   )}
 
-                  {tasksExecuted.length > 0 && (
-                    <div className="space-y-1 pt-1 text-[11px]">
-                      {tasksExecuted.map((tr) => (
-                        <div key={tr.task_id} className="flex flex-wrap items-center gap-2 text-slate-300">
-                          <span
-                            className={`font-mono font-semibold ${
-                              tr.status === 'auto_fixed'
-                                ? 'text-amber-300'
-                                : tr.status === 'attention'
-                                ? 'text-amber-300'
-                                : 'text-teal-300'
-                            }`}
-                          >
-                            {tr.status === 'auto_fixed'
-                              ? '[TASK AUTO-FIXED]'
+                  {entry.tasks_executed && entry.tasks_executed.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {entry.tasks_executed.map((tr) => (
+                        <span
+                          key={tr.task_id}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border ${
+                            tr.status === 'auto_fixed'
+                              ? 'bg-teal-950/40 border-teal-700/50 text-teal-200'
                               : tr.status === 'attention'
-                              ? '[TASK ALERT]'
-                              : '[TASK PASSED]'}
-                          </span>
-                          <span className="font-semibold text-white">{tr.title}</span>
-                          <span className="text-slate-500 font-mono">
-                            ({tr.target_metric}={tr.observed_value})
-                          </span>
-                          <span className="text-slate-400">— {tr.summary}</span>
-                        </div>
+                              ? 'bg-amber-950/40 border-amber-700/50 text-amber-200'
+                              : 'bg-slate-900 border-slate-800 text-slate-300'
+                          }`}
+                        >
+                          {tr.status === 'passed' ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          ) : tr.status === 'auto_fixed' ? (
+                            <CheckCircle2 className="w-3 h-3 text-teal-300" />
+                          ) : (
+                            <ShieldAlert className="w-3 h-3 text-amber-400" />
+                          )}
+                          <span>{tr.title}: {tr.observed_value}</span>
+                        </span>
                       ))}
                     </div>
                   )}
-
-                  {Array.isArray(log.recommended_or_taken_actions) &&
-                    log.recommended_or_taken_actions.length > 0 && (
-                      <ul className="space-y-1.5 pt-1 text-xs">
-                        {log.recommended_or_taken_actions.map((act, idx) => (
-                          <li key={idx} className="flex items-start gap-2 text-slate-300">
-                            <span
-                              className={`font-mono text-[11px] shrink-0 mt-0.5 ${
-                                act.kind === 'action_taken' ? 'text-amber-300' : 'text-blue-400'
-                              }`}
-                            >
-                              {act.kind === 'action_taken' ? '[EXECUTED]' : '[ADVISORY]'}
-                            </span>
-                            <span>
-                              <strong className="text-white font-semibold">{act.title}</strong> —{' '}
-                              {act.detail}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
                 </div>
               );
             })}
@@ -1092,111 +998,69 @@ export function ExecutiveAgentsSection({
         )}
       </div>
 
-      {/* Hire / Create New Official Modal */}
-      {showCreateModal && (
+      {/* Manage Official Tasks, Guardrails & Settings Modal */}
+      {managingAgent && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="create-official-heading"
+          aria-label={`Manage ${managingAgent.name}`}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
         >
-          <div className="w-full max-w-lg rounded-xl bg-[#0B1224] border border-slate-800 p-6 space-y-5 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3
-                  id="create-official-heading"
-                  className="font-display text-lg font-bold text-white"
-                >
-                  Hire / Create New Executive Official
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#0B1224] border border-slate-800 rounded-2xl shadow-2xl">
+            <div className="sticky top-0 z-10 px-5 py-4 bg-[#0E1730] border-b border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 text-xs font-mono font-bold rounded bg-blue-600/20 text-blue-300 border border-blue-500/30">
+                  {managingAgent.role_code}
+                </span>
+                <h3 className="font-display text-base font-bold text-white truncate">
+                  {managingAgent.name}
                 </h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Spin up an autonomous specialist official anchored exclusively to live Supabase workspace and subscription tables.
-                </p>
               </div>
               <button
                 type="button"
+                onClick={() => setManagingAgentId(null)}
                 aria-label="Close modal"
-                onClick={() => setShowCreateModal(false)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-md cursor-pointer"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateAgent} className="space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-semibold text-slate-300">
-                    Role Code
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={16}
-                    value={roleCode}
-                    onChange={(e) => setRoleCode(e.target.value.toUpperCase())}
-                    placeholder="CISO / SLA"
-                    className="w-full px-3 py-2 font-mono text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                  />
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="block text-[11px] font-semibold text-slate-300">
-                    Official Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={100}
-                    value={agentName}
-                    onChange={(e) => setAgentName(e.target.value)}
-                    placeholder="Paid Customer Value Auditor"
-                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11px] font-semibold text-slate-300">
-                  Mandate &amp; Analytical Scope
-                </label>
-                <textarea
-                  required
-                  rows={2}
-                  maxLength={500}
-                  value={responsibilities}
-                  onChange={(e) => setResponsibilities(e.target.value)}
-                  placeholder="Verify paid customer SLA delivery, schema audit accuracy, and billing alignment."
-                  className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white resize-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-semibold text-slate-300">
-                    Starting Permission Level
-                  </label>
+            <div className="p-5 space-y-6">
+              {/* Mandate & Cadence / Guardrails */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-300">Permission Guardrail</label>
                   <select
-                    value={permissionLevel}
+                    value={managingAgent.permission_level}
                     onChange={(e) =>
-                      setPermissionLevel(Number(e.target.value) as AgentPermissionLevel)
+                      void handlePermissionChange(
+                        managingAgent,
+                        Number(e.target.value) as AgentPermissionLevel
+                      )
                     }
                     className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
                   >
-                    <option value={1}>L1 · Analyst (Read-Only)</option>
-                    <option value={2}>L2 · Advisor (Alerts &amp; Briefings)</option>
-                    <option value={3}>L3 · Auto-Remediate (Safe Retries)</option>
-                    <option value={4}>L4 · Autonomous Ops</option>
+                    {([1, 2, 3, 4] as AgentPermissionLevel[]).map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {PERMISSION_META[lvl].title}
+                      </option>
+                    ))}
                   </select>
+                  <p className="text-[11px] text-slate-400">
+                    {PERMISSION_META[managingAgent.permission_level]?.guardrail}
+                  </p>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-semibold text-slate-300">
-                    Run Cadence
-                  </label>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-300">Run Cadence</label>
                   <select
-                    value={scheduleInterval}
+                    value={managingAgent.schedule_interval}
                     onChange={(e) =>
-                      setScheduleInterval(e.target.value as AgentScheduleInterval)
+                      void handleScheduleChange(
+                        managingAgent,
+                        e.target.value as AgentScheduleInterval
+                      )
                     }
                     className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
                   >
@@ -1204,27 +1068,304 @@ export function ExecutiveAgentsSection({
                     <option value="hourly">Hourly</option>
                     <option value="daily">Daily</option>
                   </select>
+                  <p className="text-[11px] text-slate-400">
+                    Next scheduled run: {formatDateShort(managingAgent.next_run_at)}
+                  </p>
                 </div>
               </div>
 
-              {/* Optional Initial Task */}
-              <div className="pt-3 border-t border-slate-800 space-y-2.5">
-                <div className="text-[11px] font-semibold text-slate-300">
-                  Initial Assigned Task (Optional — more can be added anytime)
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {/* Editable Mandate */}
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-slate-300">Official Mandate</label>
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     type="text"
-                    maxLength={100}
+                    value={responsibilitiesDraft}
+                    onChange={(e) => setResponsibilitiesDraft(e.target.value)}
+                    className="flex-1 px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingResponsibilities}
+                    onClick={() => void handleSaveResponsibilities(managingAgent)}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer shrink-0"
+                  >
+                    {savingResponsibilities ? 'Saving...' : 'Save Mandate'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Assigned Tasks List */}
+              <div className="space-y-3 border-t border-slate-800 pt-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                    <ListChecks className="w-4 h-4 text-teal-400" />
+                    <span>Assigned Tasks ({managingAgent.assigned_tasks?.length ?? 0})</span>
+                  </div>
+                </div>
+
+                {(managingAgent.assigned_tasks ?? []).length === 0 ? (
+                  <p className="text-xs text-slate-400 bg-[#060B19] border border-slate-800 rounded-lg p-3">
+                    No tasks assigned yet. Add a task below.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {(managingAgent.assigned_tasks ?? []).map((task) => (
+                      <div
+                        key={task.id}
+                        className="p-3 rounded-lg bg-[#060B19] border border-slate-800 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-xs font-semibold ${
+                                task.active ? 'text-white' : 'text-slate-500 line-through'
+                              }`}
+                            >
+                              {task.title}
+                            </span>
+                            <span className="font-mono text-[10px] text-teal-300 px-1.5 py-0.5 rounded bg-teal-950/50 border border-teal-800/50">
+                              {task.target_metric}
+                            </span>
+                            {task.auto_fix_enabled && (
+                              <span className="text-[10px] text-blue-300 font-medium">
+                                Auto-Fix On
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">
+                            {task.instruction}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleTask(managingAgent, task.id)}
+                            className={`px-2 py-1 text-[11px] font-semibold rounded border cursor-pointer ${
+                              task.active
+                                ? 'bg-emerald-950/40 text-emerald-300 border-emerald-700/50'
+                                : 'bg-slate-900 text-slate-400 border-slate-700'
+                            }`}
+                          >
+                            {task.active ? 'Active' : 'Off'}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete task ${task.title}`}
+                            onClick={() => void handleDeleteTask(managingAgent, task.id)}
+                            className="p-1.5 text-slate-400 hover:text-red-400 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Add New Task Form */}
+                <form
+                  onSubmit={(e) => void handleAddTask(e, managingAgent)}
+                  className="rounded-xl bg-[#060B19] border border-slate-800 p-4 space-y-3"
+                >
+                  <div className="text-xs font-semibold text-white">Assign New Task</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={taskTitle}
+                      onChange={(e) => setTaskTitle(e.target.value)}
+                      placeholder="Task title (e.g., Fix stalled workspace scans)"
+                      className="px-3 py-2 text-xs bg-[#0B1224] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <select
+                      value={taskTargetMetric}
+                      onChange={(e) => setTaskTargetMetric(e.target.value)}
+                      className="px-3 py-2 text-xs bg-[#0B1224] border border-slate-700 rounded-lg text-white"
+                    >
+                      {TARGET_METRIC_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={taskInstruction}
+                    onChange={(e) => setTaskInstruction(e.target.value)}
+                    placeholder="Instructions for how this official should evaluate or resolve the metric..."
+                    className="w-full px-3 py-2 text-xs bg-[#0B1224] border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={taskAutoFix}
+                        onChange={(e) => setTaskAutoFix(e.target.checked)}
+                        className="rounded border-slate-600 bg-[#0B1224] text-blue-600"
+                      />
+                      <span>Allow safe auto-fix at L3/L4</span>
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={savingTask}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{savingTask ? 'Adding...' : 'Add Task'}</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Remove Official */}
+              <div className="border-t border-slate-800 pt-4 flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs text-slate-400">
+                  Remove this executive official and its execution history.
+                </span>
+                {confirmDeleteId === managingAgent.id ? (
+                  <div className="inline-flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={deletingId === managingAgent.id}
+                      onClick={() => void handleDeleteAgent(managingAgent)}
+                      className="px-3 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-500 text-white rounded-md cursor-pointer"
+                    >
+                      {deletingId === managingAgent.id ? 'Removing...' : 'Confirm Remove'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="px-2.5 py-1.5 text-xs text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(managingAgent.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-300 bg-red-950/30 hover:bg-red-950/60 border border-red-800/50 rounded-md cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove Official</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hire / Appoint New Official Modal */}
+      {showCreateModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Appoint New Executive Official"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-lg bg-[#0B1224] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#0E1730] border-b border-slate-800 flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-white">
+                Appoint New Executive Official
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                aria-label="Close modal"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateAgent(e)} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-300">Role Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={roleCode}
+                    onChange={(e) => setRoleCode(e.target.value)}
+                    placeholder="CSO"
+                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white uppercase"
+                  />
+                </div>
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="text-xs font-medium text-slate-300">Official Title</label>
+                  <input
+                    type="text"
+                    required
+                    value={agentName}
+                    onChange={(e) => setAgentName(e.target.value)}
+                    placeholder="Chief Security & Reliability Officer"
+                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-300">Core Responsibilities</label>
+                <textarea
+                  rows={2}
+                  required
+                  value={responsibilities}
+                  onChange={(e) => setResponsibilities(e.target.value)}
+                  placeholder="Monitor platform health, errors, and customer readiness."
+                  className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-300">Permission Level</label>
+                  <select
+                    value={permissionLevel}
+                    onChange={(e) =>
+                      setPermissionLevel(Number(e.target.value) as AgentPermissionLevel)
+                    }
+                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                  >
+                    <option value={1}>L1 · Analyst</option>
+                    <option value={2}>L2 · Advisor</option>
+                    <option value={3}>L3 · Auto-Remediate</option>
+                    <option value={4}>L4 · Autonomous Ops</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-300">Cadence</label>
+                  <select
+                    value={scheduleInterval}
+                    onChange={(e) => setScheduleInterval(e.target.value as AgentScheduleInterval)}
+                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                  >
+                    <option value="15m">Every 15 Minutes</option>
+                    <option value="hourly">Hourly</option>
+                    <option value="daily">Daily</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-800 pt-3 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-300">
+                  Initial Assigned Task (Optional)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
                     value={initialTaskTitle}
                     onChange={(e) => setInitialTaskTitle(e.target.value)}
-                    placeholder="Initial task title"
-                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                    placeholder="Task title"
+                    className="px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
                   />
                   <select
                     value={initialTaskMetric}
                     onChange={(e) => setInitialTaskMetric(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
+                    className="px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
                   >
                     {TARGET_METRIC_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -1235,32 +1376,27 @@ export function ExecutiveAgentsSection({
                 </div>
                 <input
                   type="text"
-                  maxLength={300}
                   value={initialTaskInstruction}
                   onChange={(e) => setInitialTaskInstruction(e.target.value)}
-                  placeholder="Instruction (e.g., Verify paid subscribers have live AEO audit scans)"
+                  placeholder="Instruction detail"
                   className="w-full px-3 py-2 text-xs bg-[#060B19] border border-slate-700 rounded-lg text-white"
                 />
-                <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={initialTaskAutoFix}
                     onChange={(e) => setInitialTaskAutoFix(e.target.checked)}
-                    className="rounded border-slate-700 bg-[#060B19]"
+                    className="rounded border-slate-600 bg-[#060B19] text-blue-600"
                   />
-                  <span>Enable auto-remediation for this task when Level is L3+</span>
+                  <span>Enable safe auto-remediation</span>
                 </label>
               </div>
 
-              <div className="text-[11px] text-slate-400">
-                Guardrail: {PERMISSION_META[permissionLevel].guardrail}
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-300 bg-[#060B19] border border-slate-700 rounded-lg cursor-pointer"
+                  className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -1269,7 +1405,7 @@ export function ExecutiveAgentsSection({
                   disabled={creating}
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
-                  {creating ? 'Commissioning...' : 'Create Official'}
+                  {creating ? 'Appointing...' : 'Appoint Official'}
                 </button>
               </div>
             </form>

@@ -322,33 +322,37 @@ export function MultiDevicePreviewSection({
                           <div className="text-[10px] text-slate-400">8 LLMs monitored</div>
                         </div>
 
-                        <div className="space-y-1 text-[11px]">
-                          <div className="flex items-center gap-2 px-2 py-1.5 rounded bg-blue-600 text-white font-medium">
+                        <div className="space-y-1 text-[10px]">
+                          <div className="flex items-center gap-2 px-2 py-1 rounded bg-blue-600 text-white font-medium">
                             <BarChart3 className="w-3 h-3 shrink-0" />
                             <span className="truncate">AI Visibility</span>
                           </div>
-                          <div className="flex items-center gap-2 px-2 py-1.5 rounded text-slate-300">
+                          <div className="flex items-center gap-2 px-2 py-1 rounded text-slate-300">
+                            <CheckCircle2 className="w-3 h-3 shrink-0 text-slate-400" />
+                            <span className="truncate">Prompts</span>
+                          </div>
+                          <div className="flex items-center gap-2 px-2 py-1 rounded text-slate-300">
                             <GitCompare className="w-3 h-3 shrink-0 text-slate-400" />
                             <span className="truncate">Competitors</span>
                           </div>
-                          <div className="flex items-center gap-2 px-2 py-1.5 rounded text-slate-300">
+                          <div className="flex items-center gap-2 px-2 py-1 rounded text-slate-300">
                             <Link2 className="w-3 h-3 shrink-0 text-slate-400" />
                             <span className="truncate">Citations</span>
                           </div>
-                          <div className="flex items-center gap-2 px-2 py-1.5 rounded text-slate-300">
+                          <div className="flex items-center gap-2 px-2 py-1 rounded text-slate-300">
                             <FileSearch className="w-3 h-3 shrink-0 text-slate-400" />
                             <span className="truncate">Website Audit</span>
                           </div>
-                          <div className="flex items-center gap-2 px-2 py-1.5 rounded text-slate-300">
+                          <div className="flex items-center gap-2 px-2 py-1 rounded text-slate-300">
                             <ListChecks className="w-3 h-3 shrink-0 text-slate-400" />
-                            <span className="truncate">Tasks</span>
+                            <span className="truncate">Tasks &amp; Reports</span>
                           </div>
                         </div>
                       </div>
 
                       <div className="pt-2 border-t border-slate-800/80 text-[10px] text-slate-400 space-y-1">
                         <div className="flex justify-between">
-                          <span>Prompt Quota</span>
+                          <span>Illustrative Demo</span>
                           <span className="font-mono text-slate-200 tabular-nums">94/120</span>
                         </div>
                         <div className="h-1 rounded-full bg-slate-800 overflow-hidden">

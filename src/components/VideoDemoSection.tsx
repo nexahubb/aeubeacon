@@ -61,10 +61,10 @@ const VIDEO_CHAPTERS: DemoChapter[] = [
     id: 1,
     startSec: 10,
     endSec: 25,
-    title: '02. Connect Your Website',
-    shortTitle: 'Connect',
+    title: '02. Configure Workspace & Prompts',
+    shortTitle: 'Setup',
     caption:
-      'Enter your domain to verify canonical structure, map public pages, and inspect AI crawler access in seconds.',
+      'Add your brand, production domain, industry, named competitors, active AI engines, and buyer-intent prompts in one guided setup.',
     waypoints: [
       { atSec: 10, x: '36%', y: '42%', click: true, focusTarget: 'url' },
       { atSec: 13.5, x: '72%', y: '42%', click: true, focusTarget: 'connect-btn' },
@@ -77,10 +77,10 @@ const VIDEO_CHAPTERS: DemoChapter[] = [
     id: 2,
     startSec: 25,
     endSec: 40,
-    title: '03. Track AI Visibility',
+    title: '03. Run Multi-LLM Visibility Scan',
     shortTitle: 'Visibility',
     caption:
-      'AEOBeacon evaluates buyer-intent prompts across ChatGPT, Perplexity, Claude, Gemini, and more to measure mentions and placement.',
+      'Run live visibility scans across up to 8 AI engines—ChatGPT, Perplexity, Claude, Gemini, AI Overviews, Copilot, Grok, and DeepSeek.',
     waypoints: [
       { atSec: 25, x: '24%', y: '46%', click: true, focusTarget: 'ChatGPT' },
       { atSec: 28.8, x: '46%', y: '46%', click: true, focusTarget: 'Perplexity' },
@@ -95,7 +95,7 @@ const VIDEO_CHAPTERS: DemoChapter[] = [
     title: '04. Competitor & Citation Intelligence',
     shortTitle: 'Citations',
     caption:
-      'Compare recommendation share against competitors and pinpoint third-party review hubs cited in AI responses.',
+      'Benchmark mention share against competitors and uncover cited third-party review hubs where your brand is missing.',
     waypoints: [
       { atSec: 40, x: '32%', y: '48%', focusTarget: 'comp' },
       { atSec: 43.2, x: '36%', y: '58%', click: true, focusTarget: 'comp' },
@@ -107,10 +107,10 @@ const VIDEO_CHAPTERS: DemoChapter[] = [
     id: 4,
     startSec: 55,
     endSec: 70,
-    title: '05. Website Audit & Recommendations',
+    title: '05. Live Website Audit & Tasks',
     shortTitle: 'Audit',
     caption:
-      'Review technical and structured data findings, then move prioritized recommendations from Detected to Verified.',
+      'Inspect /robots.txt AI crawlers, JSON-LD schema, canonicals, and /sitemap.xml—and track auto-created tasks from Detected to Verified.',
     waypoints: [
       { atSec: 55, x: '38%', y: '46%', click: true, focusTarget: 'finding' },
       { atSec: 59.0, x: '24%', y: '68%', click: true, focusTarget: 'Detected' },
@@ -122,10 +122,10 @@ const VIDEO_CHAPTERS: DemoChapter[] = [
     id: 5,
     startSec: 70,
     endSec: 90,
-    title: '06. Reports, Progress & Next Step',
+    title: '06. Executive Reports & CSV Export',
     shortTitle: 'Reports',
     caption:
-      'Monitor historical visibility baselines across platforms and export clear reports—ready to try with your own domain.',
+      'Review live readiness, prompt outcomes, and visibility trends, then download and archive full CSV reports directly in your workspace.',
     waypoints: [
       { atSec: 70, x: '46%', y: '38%', focusTarget: 'report' },
       { atSec: 75.5, x: '50%', y: '72%', focusTarget: 'cta' },
@@ -435,7 +435,7 @@ export function VideoDemoSection({
                     </span>
                   </div>
                   <span className="text-[11px] text-slate-400 whitespace-nowrap shrink-0">
-                    <span className="hidden sm:inline">Animated Walkthrough Placeholder · </span>
+                    <span className="hidden sm:inline">Interactive Product Walkthrough · </span>
                     01:30
                   </span>
                 </div>
@@ -500,7 +500,7 @@ export function VideoDemoSection({
                         className="w-full max-w-xl bg-[#0B1224] border border-slate-800 rounded-xl p-4 sm:p-6 space-y-3.5 sm:space-y-4"
                       >
                         <div className="text-xs font-semibold text-teal-400">
-                          Project Setup · Step 1
+                          Workspace Setup · Step 1
                         </div>
                         <div
                           className={`flex flex-wrap items-center justify-between gap-2 bg-[#060B19] rounded-lg px-3 sm:px-4 py-2.5 sm:py-3 border transition-all duration-300 ${
@@ -510,7 +510,7 @@ export function VideoDemoSection({
                           }`}
                         >
                           <span className="font-mono text-xs sm:text-sm text-white truncate">
-                            https://kestrelbilling.com
+                            kestrelbilling.com · B2B Billing SaaS
                           </span>
                           <span
                             className={`text-[11px] sm:text-xs font-semibold text-white px-2.5 py-1 rounded shrink-0 transition-transform duration-200 ${
@@ -519,7 +519,7 @@ export function VideoDemoSection({
                                 : 'bg-blue-600'
                             }`}
                           >
-                            Connected
+                            Saved
                           </span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
@@ -530,9 +530,9 @@ export function VideoDemoSection({
                                 : 'border-slate-800'
                             }`}
                           >
-                            <div className="text-slate-400">Pages Mapped</div>
+                            <div className="text-slate-400">Tracked Prompts</div>
                             <div className="font-mono text-sm sm:text-base font-semibold text-white sm:mt-0.5">
-                              42 URLs
+                              12 Active
                             </div>
                           </div>
                           <div
@@ -542,9 +542,9 @@ export function VideoDemoSection({
                                 : 'border-slate-800'
                             }`}
                           >
-                            <div className="text-slate-400">Schema Check</div>
+                            <div className="text-slate-400">Competitors</div>
                             <div className="font-mono text-sm sm:text-base font-semibold text-amber-300 sm:mt-0.5">
-                              2 Gaps
+                              3 Added
                             </div>
                           </div>
                           <div
@@ -554,9 +554,9 @@ export function VideoDemoSection({
                                 : 'border-slate-800'
                             }`}
                           >
-                            <div className="text-slate-400">Project Status</div>
+                            <div className="text-slate-400">Setup Status</div>
                             <div className="font-mono text-sm sm:text-base font-semibold text-teal-400 sm:mt-0.5">
-                              Active
+                              3 / 3 Ready
                             </div>
                           </div>
                         </div>
@@ -752,14 +752,14 @@ export function VideoDemoSection({
                       >
                         <div className="inline-flex items-center gap-2 text-xs font-semibold text-teal-400">
                           <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          <span>Illustrative Baseline Progress &amp; Reporting</span>
+                          <span>Live CSV Reporting &amp; Readiness Tracking</span>
                         </div>
                         <h4 className="font-display text-lg sm:text-xl font-bold text-white">
-                          Track your own domain in minutes.
+                          Run a free Website Audit or set up your workspace.
                         </h4>
                         <p className="text-xs text-slate-300 leading-relaxed">
-                          Start Free with 5 weekly tracked prompts and a 15-page AEO audit, or
-                          unlock all 8 LLMs on Growth.
+                          Start Free with 5 tracked prompts/wk and live HTTPS audits, or unlock all
+                          8 AI engines, competitor tracking, and CSV exports on Growth.
                         </p>
                         <button
                           type="button"

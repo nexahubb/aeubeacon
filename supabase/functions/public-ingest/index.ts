@@ -109,7 +109,14 @@ Deno.serve(async (req) => {
       'unknown';
 
     const body = (await req.json()) as Record<string, unknown>;
-    const action = body.action === 'lead' ? 'lead' : body.action === 'analytics' ? 'analytics' : null;
+    const action =
+      body.action === 'lead'
+        ? 'lead'
+        : body.action === 'analytics'
+        ? 'analytics'
+        : body.action === 'free-audit'
+        ? 'free-audit'
+        : null;
     if (!action) {
       return new Response(JSON.stringify({ error: 'Invalid ingest action.' }), {
         status: 400,
@@ -120,6 +127,144 @@ Deno.serve(async (req) => {
     const adminClient = createClient(supabaseUrl, supabaseSecretKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
+
+    if (action === 'free-audit') {
+      if (!checkRateLimit(`free-audit:${clientIp}`, 10, 15 * 60 * 1000)) {
+        return new Response(JSON.stringify({ error: 'Rate limit exceeded. Try again in a few minutes.' }), {
+          status: 429,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const rawDomain = sanitizeText(body.domain, 160);
+      if (!rawDomain || !isValidDomain(rawDomain)) {
+        return new Response(JSON.stringify({ error: 'A valid public website domain is required.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const targetHost = normalizeDomain(rawDomain);
+      if (
+        targetHost === 'localhost' ||
+        targetHost.endsWith('.local') ||
+        targetHost.endsWith('.internal') ||
+        targetHost.startsWith('127.') ||
+        targetHost.startsWith('10.') ||
+        targetHost.startsWith('192.168.') ||
+        targetHost.startsWith('169.254.')
+      ) {
+        return new Response(JSON.stringify({ error: 'Public domains only.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      await adminClient.from('leads').insert({
+        lead_type: 'audit',
+        name: 'Free Audit Visitor',
+        email: '',
+        domain: targetHost,
+        plan: 'audit-preview',
+        source_section: sanitizeText(body.sourceSection, 80) || 'free_audit_modal',
+      }).catch(() => {});
+
+      const safeFetchText = async (path: string, timeoutMs: number): Promise<{ status: number; body: string }> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(`https://${targetHost}${path}`, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'AEOBeacon-FreeAudit/1.0' },
+          });
+          const text = (await res.text().catch(() => '')).slice(0, 131_072);
+          return { status: res.status, body: text };
+        } catch {
+          return { status: 0, body: '' };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const [robotsRes, homeRes, sitemapRes] = await Promise.all([
+        safeFetchText('/robots.txt', 4000),
+        safeFetchText('/', 4500),
+        safeFetchText('/sitemap.xml', 3500),
+      ]);
+
+      const robotsBlocked =
+        robotsRes.status === 200 &&
+        /Disallow:\s*\/\s*$/im.test(robotsRes.body) &&
+        /GPTBot|OAI-SearchBot|PerplexityBot|ClaudeBot|Google-Extended/i.test(robotsRes.body);
+      const html = homeRes.status >= 200 && homeRes.status < 400 ? homeRes.body : '';
+      const hasJsonLd = /application\/ld\+json/i.test(html);
+      const hasCanonical = /rel=["']canonical["']/i.test(html);
+      const hasH1 = /<h1[\s>]/i.test(html);
+      const hasSitemap =
+        sitemapRes.status === 200 && /<(urlset|sitemapindex)/i.test(sitemapRes.body);
+
+      const findings = [
+        {
+          category: 'AI Crawler Access',
+          severity: robotsBlocked ? 'High' : 'Pass',
+          title: robotsBlocked
+            ? 'AI retrieval crawlers restricted in robots.txt'
+            : 'GPTBot, PerplexityBot & OAI-SearchBot allowed in /robots.txt',
+          affectedUrl: `https://${targetHost}/robots.txt`,
+          remediation: robotsBlocked
+            ? 'Permit GPTBot, OAI-SearchBot, and PerplexityBot on public docs & product pages.'
+            : 'Keep public product and documentation routes open to AI crawlers.',
+        },
+        {
+          category: 'Structured Data',
+          severity: hasJsonLd ? 'Pass' : 'High',
+          title: hasJsonLd
+            ? 'JSON-LD structured data detected on homepage'
+            : 'Missing JSON-LD structured data on homepage',
+          affectedUrl: `https://${targetHost}/`,
+          remediation: hasJsonLd
+            ? 'Verify FAQPage & SoftwareApplication/Product schema cover key buyer attributes.'
+            : 'Add Organization, Product/SoftwareApplication, and FAQPage JSON-LD schema.',
+        },
+        {
+          category: 'Canonical & Answer Clarity',
+          severity: hasCanonical && hasH1 ? 'Pass' : 'Medium',
+          title:
+            hasCanonical && hasH1
+              ? 'Canonical tag & primary H1 heading verified'
+              : 'Missing canonical link tag or primary H1 heading',
+          affectedUrl: `https://${targetHost}/`,
+          remediation: `Ensure <link rel="canonical" href="https://${targetHost}/" /> and clear H1 entity heading.`,
+        },
+        {
+          category: 'Sitemap Coverage',
+          severity: hasSitemap ? 'Pass' : 'Medium',
+          title: hasSitemap ? 'Valid /sitemap.xml index reachable' : 'No valid /sitemap.xml detected',
+          affectedUrl: `https://${targetHost}/sitemap.xml`,
+          remediation: `Publish an accessible XML sitemap at https://${targetHost}/sitemap.xml.`,
+        },
+      ];
+
+      const readinessScore =
+        (homeRes.status >= 200 && homeRes.status < 400 ? 25 : 0) +
+        (!robotsBlocked ? 25 : 0) +
+        (hasJsonLd ? 25 : 0) +
+        (hasCanonical && hasH1 ? 15 : hasCanonical || hasH1 ? 8 : 0) +
+        (hasSitemap ? 10 : 0);
+
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          domain: targetHost,
+          readinessScore,
+          reachable: homeRes.status >= 200 && homeRes.status < 400,
+          findings,
+        }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
 
     if (action === 'lead') {
       if (!checkRateLimit(`lead:${clientIp}`, 15, 15 * 60 * 1000)) {

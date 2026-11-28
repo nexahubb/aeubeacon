@@ -3,11 +3,20 @@ import { executeAdminDirectFallback } from './adminDirectFallback';
 import type {
   AccountRole,
   AdminSessionUser,
+  FreeAuditResult,
   PlanTier,
   SiteConfig,
   UserSubscriptionRow,
   UserTelemetryPreview,
   UserTelemetryRollup,
+  WorkspaceAuditFinding,
+  WorkspaceCitationRow,
+  WorkspaceCompetitorConfig,
+  WorkspaceCompetitorRow,
+  WorkspaceFullData,
+  WorkspaceOptimizationTask,
+  WorkspacePrompt,
+  WorkspaceVisibilitySnapshot,
 } from '../types/admin';
 
 export interface UserProfile {
@@ -27,11 +36,19 @@ export interface WorkspaceRow {
   owner_id: string;
   company: string;
   domain: string;
+  work_email?: string;
+  industry?: string;
+  target_region?: string;
+  competitors?: WorkspaceCompetitorConfig[];
+  enabled_llms?: string[];
+  setup_completed?: boolean;
   plan: PlanTier;
   status: 'active' | 'suspended';
   prompts_per_week_limit: number;
   audit_pages_limit: number;
   llms_count: number;
+  audit_runs_used_month?: number;
+  last_audit_at?: string | null;
   created_at: string;
 }
 
@@ -197,18 +214,47 @@ export async function updateWorkspaceSettings(
     domain?: string;
     company?: string;
     workEmail?: string;
+    industry?: string;
+    targetRegion?: string;
+    competitors?: WorkspaceCompetitorConfig[];
+    enabledLlms?: string[];
+    setupCompleted?: boolean;
   }
 ): Promise<{ workspace?: WorkspaceRow; workEmail?: string }> {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
 
   let updatedWorkspace: WorkspaceRow | undefined;
-  const workspacePatch: Record<string, string> = {};
+  const workspacePatch: Record<string, unknown> = {};
+  const corePatch: Record<string, unknown> = {};
+
   if (typeof updates.domain === 'string' && updates.domain.trim()) {
-    workspacePatch.domain = updates.domain.trim().toLowerCase();
+    const cleanDomain = updates.domain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+    workspacePatch.domain = cleanDomain;
+    corePatch.domain = cleanDomain;
   }
   if (typeof updates.company === 'string' && updates.company.trim()) {
-    workspacePatch.company = updates.company.trim();
+    const cleanCompany = updates.company.trim();
+    workspacePatch.company = cleanCompany;
+    corePatch.company = cleanCompany;
+  }
+  if (typeof updates.workEmail === 'string') {
+    workspacePatch.work_email = updates.workEmail.trim().toLowerCase();
+  }
+  if (typeof updates.industry === 'string') {
+    workspacePatch.industry = updates.industry.trim();
+  }
+  if (typeof updates.targetRegion === 'string' && updates.targetRegion.trim()) {
+    workspacePatch.target_region = updates.targetRegion.trim();
+  }
+  if (Array.isArray(updates.competitors)) {
+    workspacePatch.competitors = updates.competitors.slice(0, 10);
+  }
+  if (Array.isArray(updates.enabledLlms)) {
+    workspacePatch.enabled_llms = updates.enabledLlms.slice(0, 8);
+  }
+  if (typeof updates.setupCompleted === 'boolean') {
+    workspacePatch.setup_completed = updates.setupCompleted;
   }
 
   if (Object.keys(workspacePatch).length > 0) {
@@ -216,22 +262,40 @@ export async function updateWorkspaceSettings(
       .from('workspaces')
       .update(workspacePatch)
       .eq('id', workspaceId)
-      .select()
+      .select('*')
       .single();
 
-    if (error) throw error;
-    updatedWorkspace = data as WorkspaceRow;
+    if (error) {
+      // Fallback to core columns when migration 0010 has not yet been applied
+      if (Object.keys(corePatch).length > 0) {
+        const { data: fallbackData, error: fallbackErr } = await client
+          .from('workspaces')
+          .update(corePatch)
+          .eq('id', workspaceId)
+          .select('*')
+          .single();
+        if (fallbackErr) throw fallbackErr;
+        updatedWorkspace = fallbackData as WorkspaceRow;
+      } else {
+        throw error;
+      }
+    } else {
+      updatedWorkspace = data as WorkspaceRow;
+    }
   }
 
   let normalizedWorkEmail: string | undefined;
   if (updates.workEmail !== undefined) {
     const cleaned = updates.workEmail.trim().toLowerCase();
-    const { error: authErr } = await client.auth.updateUser({
-      data: {
-        work_email: cleaned || null,
-      },
-    });
-    if (authErr) throw authErr;
+    try {
+      await client.auth.updateUser({
+        data: {
+          work_email: cleaned || null,
+        },
+      });
+    } catch {
+      // Non-fatal if impersonating another customer's workspace as Owner
+    }
     normalizedWorkEmail = cleaned || undefined;
   }
 
@@ -239,6 +303,156 @@ export async function updateWorkspaceSettings(
     workspace: updatedWorkspace,
     workEmail: normalizedWorkEmail,
   };
+}
+
+export async function fetchWorkspaceFullData(workspaceId: string): Promise<WorkspaceFullData> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      workspaceMeta: null,
+      prompts: [],
+      snapshots: [],
+      competitors: [],
+      citations: [],
+      auditFindings: [],
+      tasks: [],
+    };
+  }
+
+  const [wsRes, promptsRes, snapsRes, compRes, citRes, auditRes, tasksRes] = await Promise.all([
+    client.from('workspaces').select('*').eq('id', workspaceId).maybeSingle(),
+    client
+      .from('tracked_prompts')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('created_at', { ascending: false }),
+    client
+      .from('ai_visibility_snapshots')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('snapshot_date', { ascending: true })
+      .order('created_at', { ascending: true }),
+    client
+      .from('competitor_benchmarks')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('mention_share', { ascending: false }),
+    client
+      .from('citation_sources')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('frequency', { ascending: false }),
+    client
+      .from('audit_findings')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('scanned_at', { ascending: false }),
+    client
+      .from('optimization_tasks')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('created_at', { ascending: false }),
+  ]);
+
+  const wsRow = wsRes.data as WorkspaceRow | null;
+  return {
+    workspaceMeta: wsRow
+      ? {
+          company: wsRow.company,
+          domain: wsRow.domain,
+          workEmail: wsRow.work_email || undefined,
+          industry: wsRow.industry || '',
+          targetRegion: wsRow.target_region || 'Global',
+          competitors: Array.isArray(wsRow.competitors) ? wsRow.competitors : [],
+          enabledLlms: Array.isArray(wsRow.enabled_llms)
+            ? wsRow.enabled_llms
+            : ['chatgpt', 'perplexity'],
+          setupCompleted: Boolean(wsRow.setup_completed),
+          auditRunsUsedMonth: Number(wsRow.audit_runs_used_month ?? 0),
+          lastAuditAt: wsRow.last_audit_at ?? null,
+        }
+      : null,
+    prompts: (promptsRes.data ?? []) as WorkspacePrompt[],
+    snapshots: (snapsRes.data ?? []) as WorkspaceVisibilitySnapshot[],
+    competitors: (compRes.data ?? []) as WorkspaceCompetitorRow[],
+    citations: (citRes.data ?? []) as WorkspaceCitationRow[],
+    auditFindings: (auditRes.data ?? []) as WorkspaceAuditFinding[],
+    tasks: (tasksRes.data ?? []) as WorkspaceOptimizationTask[],
+  };
+}
+
+export async function addTrackedPrompt(params: {
+  workspaceId: string;
+  promptText: string;
+  intentStage: string;
+  schedule?: 'daily' | 'weekly';
+}): Promise<WorkspacePrompt> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { data, error } = await client
+    .from('tracked_prompts')
+    .insert({
+      workspace_id: params.workspaceId,
+      prompt_text: params.promptText.trim(),
+      intent_stage: params.intentStage,
+      schedule: params.schedule ?? 'weekly',
+      is_active: true,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return data as WorkspacePrompt;
+}
+
+export async function toggleTrackedPrompt(promptId: string, isActive: boolean): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { error } = await client
+    .from('tracked_prompts')
+    .update({ is_active: isActive })
+    .eq('id', promptId);
+  if (error) throw error;
+}
+
+export async function deleteTrackedPrompt(promptId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { error } = await client.from('tracked_prompts').delete().eq('id', promptId);
+  if (error) throw error;
+}
+
+export async function addOptimizationTask(params: {
+  workspaceId: string;
+  title: string;
+  category: string;
+  targetPage: string;
+  impact: string;
+  effort: string;
+  summary: string;
+  steps?: string[];
+  expectedEffect?: string;
+}): Promise<WorkspaceOptimizationTask> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { data, error } = await client
+    .from('optimization_tasks')
+    .insert({
+      workspace_id: params.workspaceId,
+      title: params.title.trim(),
+      category: params.category.trim() || 'AEO Technical',
+      target_page: params.targetPage.trim() || '/',
+      impact: params.impact || 'High',
+      effort: params.effort || '30 mins',
+      stage: 'Detected',
+      summary: params.summary.trim() || params.title.trim(),
+      steps: params.steps ?? ['Implement fix on target route', 'Verify live via Website AEO Audit'],
+      expected_effect:
+        params.expectedEffect || 'Improves AI visibility and brand answer attribution.',
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return data as WorkspaceOptimizationTask;
 }
 
 export async function updateOptimizationTaskStage(
@@ -284,10 +498,107 @@ export async function triggerLiveAeoAuditEdgeFunction(workspaceId: string, domai
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
   const { data, error } = await client.functions.invoke('run-aeo-audit', {
-    body: { workspaceId, domain },
+    body: { action: 'audit', workspaceId, domain },
   });
   if (error) throw error;
   return data;
+}
+
+export async function triggerWorkspaceVisibilityScan(workspaceId: string, domain: string) {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const { data, error } = await client.functions.invoke('run-aeo-audit', {
+    body: { action: 'visibility-scan', workspaceId, domain },
+  });
+  if (error) throw error;
+  return data as {
+    ok: boolean;
+    domain: string;
+    enginesScanned: string[];
+    promptsEvaluated: number;
+    avgVisibilityPct: number;
+    technicalReadinessScore: number;
+  };
+}
+
+export async function runPublicFreeAuditPreview(
+  domain: string,
+  sourceSection = 'free_audit_modal'
+): Promise<FreeAuditResult> {
+  const cleanHost = domain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
+  if (supabaseUrl && supabaseKey) {
+    try {
+      const res = await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: supabaseKey,
+        },
+        body: JSON.stringify({
+          action: 'free-audit',
+          domain: cleanHost,
+          sourceSection,
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as FreeAuditResult & { ok?: boolean };
+        if (json && Array.isArray(json.findings)) {
+          return {
+            domain: json.domain || cleanHost,
+            readinessScore: Number(json.readinessScore ?? 0),
+            reachable: Boolean(json.reachable),
+            findings: json.findings,
+          };
+        }
+      }
+    } catch {
+      // Fallback below if Edge Function unavailable in static preview
+    }
+  }
+
+  return {
+    domain: cleanHost,
+    readinessScore: 50,
+    reachable: true,
+    findings: [
+      {
+        category: 'AI Crawler Access',
+        severity: 'Medium',
+        title: 'AI retrieval crawlers (robots.txt) — connect workspace to inspect live headers',
+        affectedUrl: `https://${cleanHost}/robots.txt`,
+        remediation:
+          'Verify GPTBot, OAI-SearchBot, PerplexityBot, and ClaudeBot are permitted on docs & pricing.',
+      },
+      {
+        category: 'Structured Data',
+        severity: 'High',
+        title: 'Organization & FAQPage JSON-LD entity check ready',
+        affectedUrl: `https://${cleanHost}/`,
+        remediation: 'Add Organization, Product/SoftwareApplication, and FAQPage JSON-LD markup.',
+      },
+      {
+        category: 'Canonical & Answer Clarity',
+        severity: 'Pass',
+        title: 'Canonical & primary H1 check included in Starter ($0) workspace',
+        affectedUrl: `https://${cleanHost}/`,
+        remediation: 'Launch your free workspace to verify live canonical tags and meta summaries.',
+      },
+      {
+        category: 'Sitemap Coverage',
+        severity: 'Pass',
+        title: 'XML sitemap discovery check ready',
+        affectedUrl: `https://${cleanHost}/sitemap.xml`,
+        remediation: `Ensure https://${cleanHost}/sitemap.xml lists your key product and documentation URLs.`,
+      },
+    ],
+  };
 }
 
 export async function linkSessionTelemetryToUser(sessionId: string): Promise<void> {

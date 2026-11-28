@@ -385,18 +385,18 @@ export function HeroSection({ onStartFree, onWatchDemo, onExploreDemo }: HeroSec
                     </div>
                   </div>
 
-                  {/* Bottom Strip: Citation Source + Optimization Recommendation */}
+                  {/* Bottom Strip: Citation Source + Website Audit / Task Action */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                     <div className="border border-slate-800/90 bg-[#080E1D] rounded-lg p-3.5">
                       <div className="flex items-center justify-between text-xs text-slate-400">
-                        <span>Top Citation Opportunity</span>
+                        <span>Top Citation Gap</span>
                         <span className="font-mono text-amber-400">38 prompts</span>
                       </div>
                       <div className="mt-1.5 text-sm font-medium text-white truncate">
                         saasbenchmark.org
                       </div>
                       <p className="mt-0.5 text-xs text-slate-400 truncate">
-                        Cites Ordway Systems &amp; RivetBooks · Missing your brand
+                        Cites competitors · Missing your brand
                       </p>
                     </div>
 
@@ -404,19 +404,19 @@ export function HeroSection({ onStartFree, onWatchDemo, onExploreDemo }: HeroSec
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-blue-300 font-medium flex items-center gap-1.5">
                           <CheckCircle2 className="w-3.5 h-3.5 text-teal-400" />
-                          <span>Optimization Action</span>
+                          <span>Audit → Task</span>
                         </span>
-                        <span className="text-slate-400">High impact</span>
+                        <span className="text-slate-400">High Priority</span>
                       </div>
                       <div className="mt-1.5 text-sm font-medium text-white truncate">
-                        Add FAQPage JSON-LD to /solutions
+                        Add JSON-LD schema &amp; verify AI bots
                       </div>
                       <button
                         type="button"
                         onClick={onExploreDemo}
                         className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-teal-300 hover:text-teal-200 cursor-pointer"
                       >
-                        <span>Inspect in live preview</span>
+                        <span>Inspect workspace demo</span>
                         <ArrowUpRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
