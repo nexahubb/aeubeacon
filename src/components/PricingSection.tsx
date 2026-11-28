@@ -1,15 +1,16 @@
 import { useState } from 'react';
-import { PRICING_PLANS, PricingPlan } from '../data/demoData';
+import { PRICING_PLANS, type PricingPlan, type PlanTier, type SiteConfig } from '../types/admin';
 import { ArrowRight, Check } from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
-import type { SiteConfig } from '../types/admin';
+import type { BillingCycle } from '../config/paddle';
 
 interface PricingSectionProps {
-  onSelectPlan: (planId: string) => void;
+  onSelectPlan: (planId: PricingPlan['id'], billingCycle: BillingCycle) => void;
   siteConfig?: SiteConfig | null;
+  currentPlan?: PlanTier | null;
 }
 
-export function PricingSection({ onSelectPlan, siteConfig }: PricingSectionProps) {
+export function PricingSection({ onSelectPlan, siteConfig, currentPlan }: PricingSectionProps) {
   const [annual, setAnnual] = useState(true);
 
   const plans: PricingPlan[] = PRICING_PLANS.map((plan) => {
@@ -71,7 +72,7 @@ export function PricingSection({ onSelectPlan, siteConfig }: PricingSectionProps
       label: `select_plan_${plan.id}`,
       metadata: { billing_cycle: annual ? 'annual' : 'monthly' },
     });
-    onSelectPlan(plan.id);
+    onSelectPlan(plan.id, annual ? 'annual' : 'monthly');
   };
 
   return (
@@ -127,13 +128,28 @@ export function PricingSection({ onSelectPlan, siteConfig }: PricingSectionProps
               >
                 <div className="space-y-5">
                   <div>
-                    <h3
-                      className={`font-display text-xl font-bold ${
-                        plan.highlighted ? 'text-white' : 'text-slate-950'
-                      }`}
-                    >
-                      {plan.name}
-                    </h3>
+                    <div className="flex items-start justify-between gap-2">
+                      <h3
+                        className={`font-display text-xl font-bold ${
+                          plan.highlighted ? 'text-white' : 'text-slate-950'
+                        }`}
+                      >
+                        {plan.name}
+                      </h3>
+                      {currentPlan &&
+                        (currentPlan === plan.id ||
+                          (currentPlan === 'scale' && plan.id === 'agency')) && (
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-semibold uppercase rounded border shrink-0 ${
+                              plan.highlighted
+                                ? 'bg-teal-500/20 text-teal-300 border-teal-400/50'
+                                : 'bg-blue-100 text-blue-800 border-blue-200'
+                            }`}
+                          >
+                            Current Plan
+                          </span>
+                        )}
+                    </div>
                     <p
                       className={`text-xs mt-1 ${
                         plan.highlighted ? 'text-slate-300' : 'text-slate-600'

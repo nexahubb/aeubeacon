@@ -427,7 +427,8 @@ AS $$
   );
 $$;
 
--- Enforce MFA aal2 for OWNER whenever require_owner_mfa is enabled (default) OR a verified MFA factor exists.
+-- Enforce verified Email OTP (or legacy aal2) for OWNER whenever require_owner_mfa is enabled;
+-- toggling require_owner_mfa = FALSE cleanly disables secondary verification.
 CREATE OR REPLACE FUNCTION public.owner_mfa_satisfied()
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -436,21 +437,18 @@ SECURITY DEFINER
 SET search_path = public, auth
 AS $$
   SELECT auth.uid() IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM auth.users u
+      WHERE u.id = auth.uid()
+        AND u.email_confirmed_at IS NOT NULL
+    )
     AND (
-      (
-        EXISTS (
-          SELECT 1 FROM auth.mfa_factors f
-          WHERE f.user_id = auth.uid() AND f.status = 'verified'
-        )
-        AND COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->>'aal', 'aal1') = 'aal2'
-      )
-      OR (
-        COALESCE((SELECT s.require_owner_mfa FROM public.private_platform_settings s WHERE s.id = 1), TRUE) = FALSE
-        AND NOT EXISTS (
-          SELECT 1 FROM auth.mfa_factors f
-          WHERE f.user_id = auth.uid() AND f.status = 'verified'
-        )
-      )
+      COALESCE((SELECT s.require_owner_mfa FROM public.private_platform_settings s WHERE s.id = 1), TRUE) = FALSE
+      OR COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->'amr', '[]'::jsonb) @> '[{"method": "otp"}]'::jsonb
+      OR COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->'amr', '[]'::jsonb) @> '["otp"]'::jsonb
+      OR COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->'amr', '[]'::jsonb) @> '[{"method": "magiclink"}]'::jsonb
+      OR COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->'amr', '[]'::jsonb) @> '["magiclink"]'::jsonb
+      OR COALESCE(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->>'aal', 'aal1') = 'aal2'
     );
 $$;
 

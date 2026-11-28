@@ -19,6 +19,16 @@ import {
   computeBusinessIntelligence,
   maskEmail,
 } from '../supabase/functions/admin-console/bi.ts';
+import {
+  extractPaddlePriceId,
+  PADDLE_PRICE_MAP,
+  verifyPaddleSignature,
+} from '../supabase/functions/paddle-webhook/paddle.ts';
+import {
+  analyzeExecutiveAgent,
+  normalizeAssignedTasks,
+  type AgentLiveSnapshot,
+} from '../supabase/functions/run-autonomous-agents/agents.ts';
 
 const ROOT = process.cwd();
 
@@ -149,25 +159,24 @@ describe('2. RBAC & Mandatory OWNER MFA Enforcement (admin-console)', () => {
     assert.equal(gate.status, 403);
   });
 
-  it('enforces mandatory OWNER AAL2 MFA with zero passcode bypasses', () => {
-    const unenrolled = checkActorSessionAccess({
+  it('allows active OWNER and ADMIN sign-ins directly without secondary OTP/MFA/AAL2 locks', () => {
+    const directOwner = checkActorSessionAccess({
       ...ownerAal2,
-      mfaEnrolled: false,
       aal: 'aal1',
+      emailConfirmed: true,
+      emailOtpVerified: false,
+      requireOwnerMfa: true,
     });
-    assert.equal(unenrolled.allowed, false);
-    assert.equal(unenrolled.code, 'MFA_ENROLLMENT_REQUIRED');
-
-    const aal1 = checkActorSessionAccess({
-      ...ownerAal2,
-      mfaEnrolled: true,
-      aal: 'aal1',
-    });
-    assert.equal(aal1.allowed, false);
-    assert.equal(aal1.code, 'MFA_REQUIRED');
+    assert.equal(directOwner.allowed, true);
 
     const aal2 = checkActorSessionAccess(ownerAal2);
     assert.equal(aal2.allowed, true);
+
+    const suspendedOwner = checkActorSessionAccess({
+      ...ownerAal2,
+      status: 'suspended',
+    });
+    assert.equal(suspendedOwner.allowed, false);
   });
 
   it('restricts Business Intelligence, role appointments, billing, and OWNER protection strictly', () => {
@@ -532,6 +541,30 @@ describe('4. PostgreSQL Schema & RLS Security Invariants (0001_initial_schema.sq
     assert.equal(lockSql.includes('IF NOT public.is_admin() THEN'), true);
     assert.equal(lockSql.includes('v_uid UUID := auth.uid();'), true);
   });
+
+  it('allows Email OTP verified sessions and clean MFA toggle-off in owner_mfa_satisfied() (0006_owner_email_otp_mfa.sql)', () => {
+    const otpSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0006_owner_email_otp_mfa.sql'),
+      'utf8'
+    );
+    assert.equal(otpSql.includes('CREATE OR REPLACE FUNCTION public.owner_mfa_satisfied()'), true);
+    assert.equal(otpSql.includes('u.email_confirmed_at IS NOT NULL'), true);
+    assert.equal(otpSql.includes('[{"method": "otp"}]'), true);
+    assert.equal(otpSql.includes('[{"method": "magiclink"}]'), true);
+    assert.equal(otpSql.includes("aal', 'aal1') = 'aal2'"), true);
+    assert.equal(otpSql.includes('require_owner_mfa'), true);
+    assert.equal(otpSql.includes('REVOKE ALL ON FUNCTION public.owner_mfa_satisfied() FROM PUBLIC, anon;'), true);
+  });
+
+  it('removes secondary verification lock for authenticated OWNER sessions (0008_remove_owner_verification_lock.sql)', () => {
+    const unlockSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0008_remove_owner_verification_lock.sql'),
+      'utf8'
+    );
+    assert.equal(unlockSql.includes('CREATE OR REPLACE FUNCTION public.owner_mfa_satisfied()'), true);
+    assert.equal(unlockSql.includes('SELECT auth.uid() IS NOT NULL;'), true);
+    assert.equal(unlockSql.includes('SET require_owner_mfa = FALSE'), true);
+  });
 });
 
 describe('5. Frontend Secret Exposure & Vercel/Bun Integrity Check', () => {
@@ -581,3 +614,315 @@ describe('5. Frontend Secret Exposure & Vercel/Bun Integrity Check', () => {
     assert.equal(fs.existsSync(path.join(ROOT, 'server.ts')), false);
   });
 });
+
+describe('6. Paddle Billing Webhook HMAC Verification, Price Map & SQL RLS (0007_paddle_subscriptions.sql)', () => {
+  it('accepts valid Paddle-Signature HMAC-SHA256 headers and rejects tampered/stale payloads', async () => {
+    const secret = 'pdl_ntfset_test_secret_123456';
+    const rawBody = JSON.stringify({
+      event_type: 'subscription.created',
+      data: { id: 'sub_01test', custom_data: { userId: '00000000-0000-4000-8000-000000000001' } },
+    });
+    const ts = 1764320000;
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(`${ts}:${rawBody}`));
+    const h1 = Array.from(new Uint8Array(mac))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    assert.equal(
+      await verifyPaddleSignature({
+        signatureHeader: `ts=${ts};h1=${h1}`,
+        rawBody,
+        webhookSecret: secret,
+        nowSeconds: ts + 10,
+        maxAgeSeconds: 600,
+      }),
+      true
+    );
+
+    assert.equal(
+      await verifyPaddleSignature({
+        signatureHeader: `ts=${ts};h1=${h1}`,
+        rawBody: rawBody.replace('sub_01test', 'sub_tampered'),
+        webhookSecret: secret,
+        nowSeconds: ts + 10,
+        maxAgeSeconds: 600,
+      }),
+      false
+    );
+
+    assert.equal(
+      await verifyPaddleSignature({
+        signatureHeader: `ts=${ts};h1=${h1}`,
+        rawBody,
+        webhookSecret: secret,
+        nowSeconds: ts + 1200,
+        maxAgeSeconds: 600,
+      }),
+      false
+    );
+
+    assert.equal(
+      await verifyPaddleSignature({
+        signatureHeader: null,
+        rawBody,
+        webhookSecret: secret,
+      }),
+      false
+    );
+  });
+
+  it('maps all 4 configured Paddle Sandbox Price IDs accurately and extracts nested price IDs', () => {
+    assert.deepEqual(
+      {
+        plan: PADDLE_PRICE_MAP.pri_01m8gf51zc7dm536zp5r9pqcxw?.plan,
+        cycle: PADDLE_PRICE_MAP.pri_01m8gf51zc7dm536zp5r9pqcxw?.billing_cycle,
+      },
+      { plan: 'growth', cycle: 'monthly' }
+    );
+    assert.deepEqual(
+      {
+        plan: PADDLE_PRICE_MAP.pri_01m8gfcd4q6zgpqskc4hhrj8qj?.plan,
+        cycle: PADDLE_PRICE_MAP.pri_01m8gfcd4q6zgpqskc4hhrj8qj?.billing_cycle,
+      },
+      { plan: 'growth', cycle: 'annual' }
+    );
+    assert.deepEqual(
+      {
+        plan: PADDLE_PRICE_MAP.pri_01m8gffway449b25n374j691w1?.plan,
+        cycle: PADDLE_PRICE_MAP.pri_01m8gffway449b25n374j691w1?.billing_cycle,
+      },
+      { plan: 'scale', cycle: 'monthly' }
+    );
+    assert.deepEqual(
+      {
+        plan: PADDLE_PRICE_MAP.pri_01m8gfknws402t5j6zyy3586mj?.plan,
+        cycle: PADDLE_PRICE_MAP.pri_01m8gfknws402t5j6zyy3586mj?.billing_cycle,
+      },
+      { plan: 'scale', cycle: 'annual' }
+    );
+
+    assert.equal(
+      extractPaddlePriceId({ items: [{ price: { id: 'pri_01m8gfcd4q6zgpqskc4hhrj8qj' } }] }),
+      'pri_01m8gfcd4q6zgpqskc4hhrj8qj'
+    );
+  });
+
+  it('enforces RLS and starter auto-initialization in 0007_paddle_subscriptions.sql', () => {
+    const paddleSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0007_paddle_subscriptions.sql'),
+      'utf8'
+    );
+    assert.equal(paddleSql.includes('CREATE TABLE IF NOT EXISTS public.user_subscriptions'), true);
+    assert.equal(paddleSql.includes('ALTER TABLE public.user_subscriptions ENABLE ROW LEVEL SECURITY;'), true);
+    assert.equal(paddleSql.includes('REVOKE INSERT, UPDATE, DELETE ON TABLE public.user_subscriptions FROM authenticated;'), true);
+    assert.equal(paddleSql.includes('USING (auth.uid() = user_id);'), true);
+    assert.equal(paddleSql.includes('CREATE TRIGGER trg_auth_user_default_subscription'), true);
+  });
+});
+
+describe('7. Autonomous Executive AI Agents RBAC, Live Analysis & Guardrails (0009_autonomous_agents.sql)', () => {
+  const emptySnapshot: AgentLiveSnapshot = {
+    authUserCount: 0,
+    unverifiedAuthUsers: 0,
+    profiles: [],
+    userSubscriptions: [],
+    workspaces: [],
+    auditFindings: [],
+    trackedPrompts: [],
+    visibilitySnapshots: [],
+    optimizationTasks: [],
+    leads: [],
+    analyticsEvents: [],
+    siteSettings: null,
+  };
+
+  it('restricts all agent governance actions strictly to OWNER role', () => {
+    const owner: ActorContext = {
+      userId: 'owner-1',
+      email: 'owner@aeobeacon.com',
+      role: 'OWNER',
+      isOwner: true,
+      status: 'active',
+      aal: 'aal1',
+      mfaEnrolled: false,
+      requireOwnerMfa: false,
+    };
+    const admin: ActorContext = {
+      userId: 'admin-1',
+      email: 'admin@aeobeacon.com',
+      role: 'ADMIN',
+      isOwner: false,
+      status: 'active',
+      aal: 'aal1',
+      mfaEnrolled: false,
+      requireOwnerMfa: false,
+    };
+    const customer: ActorContext = {
+      userId: 'cust-1',
+      email: 'user@company.com',
+      role: 'CUSTOMER',
+      isOwner: false,
+      status: 'active',
+      aal: 'aal1',
+      mfaEnrolled: false,
+      requireOwnerMfa: false,
+    };
+
+    const actions = ['agents-list', 'agent-create', 'agent-update', 'agent-delete', 'agent-run'] as const;
+    for (const action of actions) {
+      assert.equal(authorizeAdminAction({ actor: owner, action }).allowed, true);
+      const adminRes = authorizeAdminAction({ actor: admin, action });
+      assert.equal(adminRes.allowed, false);
+      assert.equal(adminRes.status, 403);
+      const custRes = authorizeAdminAction({ actor: customer, action });
+      assert.equal(custRes.allowed, false);
+      assert.equal(custRes.status, 403);
+    }
+  });
+
+  it('produces zero-based live metrics with zero dummy data on empty database snapshots', () => {
+    const cfoZero = analyzeExecutiveAgent(
+      {
+        role_code: 'CFO',
+        name: 'CFO Agent',
+        responsibilities: 'Audit live billing revenue',
+        permission_level: 1,
+        assigned_tasks: [],
+      },
+      emptySnapshot
+    );
+    assert.equal(cfoZero.metrics_analyzed.mrrDollars, 0);
+    assert.equal(cfoZero.metrics_analyzed.arrDollars, 0);
+    assert.equal(cfoZero.metrics_analyzed.activePaidSubscriptions, 0);
+    assert.equal(cfoZero.run_status, 'success');
+    assert.equal(cfoZero.tasks_executed.length, 0);
+  });
+
+  it('computes real CFO MRR/ARR & enforces L1 read-only vs L3 auto-remediation on custom assigned_tasks', () => {
+    const now = new Date('2026-11-28T10:00:00.000Z');
+    const liveSnapshot: AgentLiveSnapshot = {
+      ...emptySnapshot,
+      userSubscriptions: [
+        {
+          user_id: 'u1',
+          plan: 'growth',
+          billing_cycle: 'annual',
+          subscription_status: 'active',
+          paddle_subscription_id: 'sub_1',
+          current_period_end: null,
+          updated_at: '2026-11-28T00:00:00.000Z',
+        },
+        {
+          user_id: 'u2',
+          plan: 'scale',
+          billing_cycle: 'monthly',
+          subscription_status: 'active',
+          paddle_subscription_id: 'sub_2',
+          current_period_end: null,
+          updated_at: '2026-11-28T00:00:00.000Z',
+        },
+      ],
+      workspaces: [
+        {
+          id: 'ws-1',
+          owner_id: 'u1',
+          company: 'Acme',
+          domain: 'acme.com',
+          plan: 'starter', // mismatched vs active growth subscription
+          status: 'active',
+          prompts_per_week_limit: 5,
+          audit_pages_limit: 15,
+          llms_count: 2,
+          audit_runs_used_month: 0,
+          last_audit_at: null,
+          created_at: '2026-11-01T00:00:00.000Z',
+        },
+      ],
+      trackedPrompts: [
+        {
+          id: 'tp-1',
+          workspace_id: 'ws-1',
+          intent_stage: 'commercial',
+          schedule: 'daily',
+          is_active: true,
+          created_at: '2026-11-01T00:00:00.000Z',
+        },
+      ],
+      siteSettings: { growth_annual_price: 38, agency_annual_price: 118 },
+    };
+
+    const tasks = normalizeAssignedTasks([
+      {
+        id: 't1',
+        title: 'Sync paid workspace entitlements',
+        instruction: 'Ensure Paddle subscribers receive paid limits.',
+        target_metric: 'planEntitlementMismatches',
+        auto_fix_enabled: true,
+        active: true,
+      },
+    ]);
+
+    // L1 Read-Only: detects mismatch & warns, zero mutations queued
+    const cfoL1 = analyzeExecutiveAgent(
+      {
+        role_code: 'CFO',
+        name: 'CFO Agent',
+        responsibilities: 'Billing reconciliation',
+        permission_level: 1,
+        assigned_tasks: tasks,
+      },
+      liveSnapshot,
+      now
+    );
+    assert.equal(cfoL1.metrics_analyzed.mrrDollars, 38 + 149);
+    assert.equal(cfoL1.metrics_analyzed.arrDollars, (38 + 149) * 12);
+    assert.equal(cfoL1.run_status, 'warning');
+    assert.equal(cfoL1.remediationPlan.subscriptionTierSyncs.length, 0);
+    assert.equal(cfoL1.tasks_executed[0]?.status, 'attention');
+
+    // L3 Auto-Remediate: automatically queues tier sync + records action_taken
+    const cfoL3 = analyzeExecutiveAgent(
+      {
+        role_code: 'CFO',
+        name: 'CFO Agent',
+        responsibilities: 'Billing reconciliation',
+        permission_level: 3,
+        assigned_tasks: tasks,
+      },
+      liveSnapshot,
+      now
+    );
+    assert.equal(cfoL3.run_status, 'action_taken');
+    assert.equal(cfoL3.remediationPlan.subscriptionTierSyncs.length, 1);
+    assert.equal(cfoL3.remediationPlan.subscriptionTierSyncs[0]?.targetPlan, 'growth');
+    assert.equal(cfoL3.tasks_executed[0]?.status, 'auto_fixed');
+  });
+
+  it('verifies 0009_autonomous_agents.sql enforces OWNER RLS, tasks columns, 15m Level 3 seeds & cron SQL', () => {
+    const agentsSql = fs.readFileSync(
+      path.join(ROOT, 'supabase/migrations/0009_autonomous_agents.sql'),
+      'utf8'
+    );
+    assert.equal(agentsSql.includes('CREATE TABLE IF NOT EXISTS public.autonomous_agents'), true);
+    assert.equal(agentsSql.includes('CREATE TABLE IF NOT EXISTS public.agent_execution_logs'), true);
+    assert.equal(agentsSql.includes('assigned_tasks JSONB NOT NULL'), true);
+    assert.equal(agentsSql.includes('tasks_executed JSONB NOT NULL'), true);
+    assert.equal(agentsSql.includes('public.is_owner() AND public.owner_mfa_satisfied()'), true);
+    assert.equal(agentsSql.includes("'CTO'"), true);
+    assert.equal(agentsSql.includes("'CFO'"), true);
+    assert.equal(agentsSql.includes("'CMO'"), true);
+    assert.equal(agentsSql.includes("'CPO'"), true);
+    assert.equal(agentsSql.includes("'COO'"), true);
+    assert.equal(agentsSql.includes('pg_cron'), true);
+    assert.equal(agentsSql.includes('x-cron-secret'), true);
+  });
+});
+

@@ -154,16 +154,20 @@ async function dispatchTelemetry(entry: TrackedEvent, sessionId: string): Promis
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
-  await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
-    method: 'POST',
-    headers,
-    keepalive: true,
-    body: JSON.stringify({
-      action: 'analytics',
-      sessionId,
-      ...entry,
-    }),
-  });
+  try {
+    await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
+      method: 'POST',
+      headers,
+      keepalive: true,
+      body: JSON.stringify({
+        action: 'analytics',
+        sessionId,
+        ...entry,
+      }),
+    });
+  } catch {
+    // Non-blocking background telemetry
+  }
 }
 
 export function trackEvent(

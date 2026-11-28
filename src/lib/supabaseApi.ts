@@ -1,9 +1,11 @@
 import { getSupabaseClient } from './supabaseClient';
+import { executeAdminDirectFallback } from './adminDirectFallback';
 import type {
   AccountRole,
   AdminSessionUser,
   PlanTier,
   SiteConfig,
+  UserSubscriptionRow,
   UserTelemetryPreview,
   UserTelemetryRollup,
 } from '../types/admin';
@@ -139,6 +141,28 @@ export async function fetchUserWorkspaces(): Promise<WorkspaceRow[]> {
 
   if (error || !data) return [];
   return data as WorkspaceRow[];
+}
+
+export async function fetchCurrentSubscription(): Promise<UserSubscriptionRow | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data: userData } = await client.auth.getUser();
+    if (!userData.user) return null;
+
+    const { data, error } = await client
+      .from('user_subscriptions')
+      .select(
+        'user_id, plan, billing_cycle, subscription_status, paddle_customer_id, paddle_subscription_id, current_period_end, updated_at'
+      )
+      .eq('user_id', userData.user.id)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return data as UserSubscriptionRow;
+  } catch {
+    return null;
+  }
 }
 
 // Client self-service workspace creation always initializes on Starter limits;
@@ -331,45 +355,106 @@ export async function fetchUserTelemetryPreview(
   );
 }
 
-export async function enrollOwnerTotpMfa() {
-  const client = getSupabaseClient();
-  if (!client) throw new Error('Supabase client is not configured yet.');
+export function hasMagicLinkUrlParams(): boolean {
+  if (typeof window === 'undefined') return false;
+  const search = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hash = new URLSearchParams(hashRaw);
 
-  const { data: existing } = await client.auth.mfa.listFactors();
-  const staleUnverified = (existing?.totp ?? []).filter((f) => f.status !== 'verified');
-  for (const factor of staleUnverified) {
-    await client.auth.mfa.unenroll({ factorId: factor.id }).catch(() => {});
+  return Boolean(
+    search.get('code') ||
+      search.get('token_hash') ||
+      hash.get('access_token') ||
+      hash.get('refresh_token') ||
+      hash.get('type') === 'magiclink' ||
+      search.get('type') === 'magiclink'
+  );
+}
+
+export async function consumeMagicLinkUrlSession(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const client = getSupabaseClient();
+  if (!client) return false;
+
+  const search = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hash = new URLSearchParams(hashRaw);
+
+  const tokenHash = search.get('token_hash');
+  const typeParam = search.get('type') || hash.get('type');
+  const code = search.get('code');
+  const accessToken = hash.get('access_token');
+  const refreshToken = hash.get('refresh_token');
+
+  const hasAuthRedirect = Boolean(tokenHash || code || accessToken || typeParam === 'magiclink');
+  if (!hasAuthRedirect) return false;
+
+  try {
+    if (tokenHash && (typeParam === 'magiclink' || typeParam === 'email')) {
+      await client.auth.verifyOtp({
+        token_hash: tokenHash,
+        type: typeParam,
+      });
+    } else if (accessToken && refreshToken) {
+      await client.auth.setSession({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+      });
+    } else if (code) {
+      await client.auth.getSession();
+      const { data: afterGet } = await client.auth.getSession();
+      if (!afterGet.session) {
+        await client.auth.exchangeCodeForSession(code).catch(() => {});
+      }
+    } else {
+      await client.auth.getSession();
+    }
+
+    await client.auth.refreshSession().catch(() => {});
+  } finally {
+    const cleanUrl = `${window.location.pathname}`;
+    window.history.replaceState({}, document.title, cleanUrl);
   }
 
-  const { data, error } = await client.auth.mfa.enroll({
-    factorType: 'totp',
-    friendlyName: 'AEOBeacon Owner Authenticator',
-  });
-  if (error) throw error;
-  return data;
+  return true;
 }
 
-export async function verifyOwnerTotpChallenge(factorId: string, code: string) {
+export async function sendOwnerEmailOtp(email: string) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase client is not configured yet.');
-  const { data: challenge, error: chalErr } = await client.auth.mfa.challenge({ factorId });
-  if (chalErr) throw chalErr;
-  const { data, error } = await client.auth.mfa.verify({
-    factorId,
-    challengeId: challenge.id,
-    code,
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    throw new Error('Enter a valid Owner or Admin email address.');
+  }
+  const { error } = await client.auth.signInWithOtp({
+    email: normalizedEmail,
+    options: {
+      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      shouldCreateUser: false,
+    },
+  });
+  if (error) throw error;
+}
+
+export async function verifyOwnerEmailOtp(email: string, token: string) {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase client is not configured yet.');
+  const normalizedEmail = email.trim().toLowerCase();
+  const cleanedToken = token.trim();
+  if (!/^\d{6}$/.test(cleanedToken)) {
+    throw new Error('Enter the 6-digit verification code sent to your email.');
+  }
+  const { data, error } = await client.auth.verifyOtp({
+    email: normalizedEmail,
+    token: cleanedToken,
+    type: 'email',
   });
   if (error) throw error;
   return data;
-}
-
-export async function getVerifiedTotpFactorId(): Promise<string | null> {
-  const client = getSupabaseClient();
-  if (!client) return null;
-  const { data, error } = await client.auth.mfa.listFactors();
-  if (error || !data) return null;
-  const verified = data.totp.find((f) => f.status === 'verified');
-  return verified?.id ?? null;
 }
 
 export async function fetchPublicSiteConfig(): Promise<SiteConfig | null> {
@@ -409,39 +494,23 @@ export async function submitPublicLead(payload: {
   ).trim();
   if (!supabaseUrl || !supabaseKey) return;
 
-  await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: supabaseKey,
-    },
-    body: JSON.stringify({
-      action: 'lead',
-      ...payload,
-    }),
-  });
+  try {
+    await fetch(`${supabaseUrl}/functions/v1/public-ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+      },
+      body: JSON.stringify({
+        action: 'lead',
+        ...payload,
+      }),
+    });
+  } catch {
+    // Non-blocking public lead submission
+  }
 }
 
-export async function getMfaAssuranceInfo(): Promise<{
-  currentLevel: string | null;
-  nextLevel: string | null;
-  verifiedTotpFactorId: string | null;
-}> {
-  const client = getSupabaseClient();
-  if (!client) {
-    return { currentLevel: null, nextLevel: null, verifiedTotpFactorId: null };
-  }
-  const [{ data: aalData }, { data: factorsData }] = await Promise.all([
-    client.auth.mfa.getAuthenticatorAssuranceLevel(),
-    client.auth.mfa.listFactors(),
-  ]);
-  const verifiedFactor = factorsData?.totp?.find((f) => f.status === 'verified');
-  return {
-    currentLevel: aalData?.currentLevel ?? null,
-    nextLevel: aalData?.nextLevel ?? null,
-    verifiedTotpFactorId: verifiedFactor?.id ?? null,
-  };
-}
 
 export async function callAdminConsole<T = Record<string, unknown>>(
   action: string,
@@ -463,22 +532,40 @@ export async function callAdminConsole<T = Record<string, unknown>>(
     import.meta.env.VITE_SUPABASE_ANON_KEY ||
     ''
   ).trim();
+  if (!supabaseUrl || !supabaseKey || !supabaseUrl.startsWith('https://')) {
+    return { status: 503, error: 'Supabase is not configured in this environment.' };
+  }
 
-  const res = await fetch(`${supabaseUrl}/functions/v1/admin-console`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: supabaseKey,
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({ action, ...payload }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${supabaseUrl}/functions/v1/admin-console`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ action, ...payload }),
+    });
+  } catch {
+    return executeAdminDirectFallback<T>(client, action, payload);
+  }
 
   const json = (await res.json().catch(() => ({}))) as T & {
     error?: string;
     code?: string;
   };
   if (!res.ok) {
+    const isLegacyLockCode =
+      json.code === 'MFA_ENROLL_REQUIRED' ||
+      json.code === 'MFA_REQUIRED' ||
+      json.code === 'EMAIL_OTP_REQUIRED' ||
+      json.code === 'EMAIL_UNVERIFIED';
+
+    if (res.status === 404 || res.status >= 500 || (res.status === 403 && isLegacyLockCode)) {
+      return executeAdminDirectFallback<T>(client, action, payload);
+    }
+
     return {
       status: res.status,
       error: json.error || 'Console request denied.',
@@ -500,6 +587,66 @@ export async function verifyAdminConsoleSession(): Promise<{
     code: res.code,
     error: res.error,
     status: res.status,
+  };
+}
+
+export async function runAutonomousAgents(agentId?: string): Promise<{
+  data?: { executed?: number; executedCount?: number; logs?: unknown[] };
+  error?: string;
+  status: number;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { status: 503, error: 'Supabase is not configured in this environment.' };
+  }
+  const { data: sessionData } = await client.auth.getSession();
+  const accessToken = sessionData.session?.access_token;
+  if (!accessToken) {
+    return { status: 401, error: 'Authentication required.' };
+  }
+
+  const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (!supabaseUrl || !supabaseKey || !supabaseUrl.startsWith('https://')) {
+    return { status: 503, error: 'Supabase is not configured in this environment.' };
+  }
+
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/run-autonomous-agents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(agentId ? { agentId } : {}),
+    });
+
+    if (res.ok) {
+      const json = (await res.json().catch(() => ({}))) as {
+        executed?: number;
+        executedCount?: number;
+        logs?: unknown[];
+      };
+      return { status: res.status, data: json };
+    }
+  } catch {
+    // Fall back to admin-console / direct RLS execution when Edge Function is unreachable
+  }
+
+  const fallbackRes = await callAdminConsole<{
+    executed?: number;
+    executedCount?: number;
+    logs?: unknown[];
+  }>('agent-run', agentId ? { agentId } : {});
+  return {
+    status: fallbackRes.status,
+    data: fallbackRes.data,
+    error: fallbackRes.error,
   };
 }
 

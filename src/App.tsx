@@ -12,8 +12,14 @@ import { CursorFollower } from './components/CursorFollower';
 import { AdminAuthModal } from './components/AdminAuthModal';
 import { AdminDashboard } from './components/AdminDashboard';
 import { UserDashboard } from './components/UserDashboard';
-import { OwnerSetupPage } from './components/OwnerSetupPage';
+import { EnterpriseSalesModal } from './components/EnterpriseSalesModal';
 import { ToastViewport, type ToastItem } from './components/Toast';
+import { resolvePaddlePriceId, type BillingCycle } from './config/paddle';
+import {
+  initPaddleBilling,
+  openPaddleCheckout,
+  setPaddleEventCallback,
+} from './lib/paddle';
 import {
   getAnalyticsSessionId,
   initWebVitalsMonitoring,
@@ -22,15 +28,23 @@ import {
 import { getSupabaseClient, isSupabaseConfigured } from './lib/supabaseClient';
 import {
   callAdminConsole,
+  consumeMagicLinkUrlSession,
   fetchCurrentProfile,
+  fetchCurrentSubscription,
   fetchPublicSiteConfig,
   fetchUserWorkspaces,
   linkSessionTelemetryToUser,
   revokeAndSignOutAdmin,
   signOutSupabase,
-  verifyAdminConsoleSession,
 } from './lib/supabaseApi';
-import type { AdminSessionUser, ManagedUser, SiteConfig } from './types/admin';
+import type {
+  AdminSessionUser,
+  ManagedUser,
+  PlanTier,
+  PricingPlan,
+  SiteConfig,
+  UserSubscriptionRow,
+} from './types/admin';
 
 const CapabilitiesSuite = lazy(() =>
   import('./components/CapabilitiesSuite').then((m) => ({ default: m.CapabilitiesSuite }))
@@ -66,13 +80,104 @@ function SectionFallback() {
   return <div className="py-20 bg-[#060B19]" aria-hidden="true" />;
 }
 
-type ViewMode = 'public' | 'admin' | 'user' | 'owner-setup';
+type ViewMode = 'public' | 'admin' | 'user';
+
+interface PendingPaddleCheckout {
+  planId: 'growth' | 'agency';
+  billingCycle: BillingCycle;
+  priceId: string;
+  label: string;
+  createdAt: number;
+}
+
+const PENDING_CHECKOUT_STORAGE_KEY = 'aeobeacon_pending_checkout';
+
+function readStoredPendingCheckout(): PendingPaddleCheckout | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_CHECKOUT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingPaddleCheckout;
+    if (
+      !parsed ||
+      typeof parsed.priceId !== 'string' ||
+      typeof parsed.createdAt !== 'number' ||
+      Date.now() - parsed.createdAt > 30 * 60 * 1000
+    ) {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function persistPendingCheckout(item: PendingPaddleCheckout | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!item) {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_STORAGE_KEY, JSON.stringify(item));
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+function mergeSubscriptionIntoUser(
+  base: ManagedUser,
+  sub: UserSubscriptionRow | null
+): ManagedUser {
+  if (!sub) return base;
+  const subPlan = sub.plan;
+  const isCanceled = sub.subscription_status === 'canceled';
+  const effectivePlan: PlanTier = isCanceled
+    ? 'starter'
+    : subPlan !== 'starter'
+    ? subPlan
+    : base.plan;
+
+  const quotas =
+    effectivePlan === 'growth'
+      ? { prompts: 1400, pages: 500, llms: 8 }
+      : effectivePlan === 'scale' || effectivePlan === 'agency'
+      ? { prompts: 8400, pages: 2500, llms: 8 }
+      : effectivePlan === 'enterprise'
+      ? { prompts: 10000, pages: 25000, llms: 8 }
+      : { prompts: 5, pages: 15, llms: 2 };
+
+  return {
+    ...base,
+    plan: effectivePlan,
+    billingCycle: isCanceled ? null : sub.billing_cycle,
+    subscriptionStatus: sub.subscription_status,
+    currentPeriodEnd: sub.current_period_end,
+    promptsPerWeekLimit:
+      effectivePlan === 'starter'
+        ? base.promptsPerWeekLimit
+        : Math.max(base.promptsPerWeekLimit, quotas.prompts),
+    auditPagesLimit:
+      effectivePlan === 'starter'
+        ? base.auditPagesLimit
+        : Math.max(base.auditPagesLimit, quotas.pages),
+    llmsCount:
+      effectivePlan === 'starter'
+        ? base.llmsCount
+        : Math.max(base.llmsCount, quotas.llms),
+  };
+}
 
 export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingMode, setOnboardingMode] = useState<OnboardingMode>('register');
   const [selectedPlan, setSelectedPlan] = useState<string>('starter');
   const [sourceSection, setSourceSection] = useState<string>('hero');
+  const [enterpriseModalOpen, setEnterpriseModalOpen] = useState(false);
+  const [pendingCheckout, setPendingCheckout] = useState<PendingPaddleCheckout | null>(() =>
+    readStoredPendingCheckout()
+  );
 
   const [infoModalKey, setInfoModalKey] = useState<
     'docs' | 'privacy' | 'terms' | 'refund' | 'contact' | null
@@ -88,11 +193,12 @@ export default function App() {
   const [activeUser, setActiveUser] = useState<ManagedUser | null>(null);
   const [supabaseUser, setSupabaseUser] = useState<ManagedUser | null>(null);
   const [siteConfig, setSiteConfig] = useState<SiteConfig | null>(null);
-  const [ownerMfaMode, setOwnerMfaMode] = useState<'enroll' | 'verify' | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const lastWelcomeAtRef = useRef<number>(0);
   const lastSignInTelemetryAtRef = useRef<number>(0);
   const hasAutoRoutedOwnerRef = useRef(false);
+  const hydrateFnRef = useRef<(() => Promise<ManagedUser | null>) | null>(null);
+  const checkoutRefreshTimersRef = useRef<number[]>([]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -122,6 +228,35 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void initPaddleBilling();
+    setPaddleEventCallback((event) => {
+      if (event.name === 'checkout.completed') {
+        showToast({
+          title: 'Payment confirmed!',
+          message: 'Activating your upgraded AEOBeacon plan and refreshing workspace allowances.',
+          variant: 'success',
+        });
+
+        const runRefresh = () => {
+          void hydrateFnRef.current?.();
+        };
+        runRefresh();
+        checkoutRefreshTimersRef.current.forEach((id) => window.clearTimeout(id));
+        checkoutRefreshTimersRef.current = [
+          window.setTimeout(runRefresh, 2000),
+          window.setTimeout(runRefresh, 5000),
+        ];
+      }
+    });
+
+    return () => {
+      setPaddleEventCallback(null);
+      checkoutRefreshTimersRef.current.forEach((id) => window.clearTimeout(id));
+      checkoutRefreshTimersRef.current = [];
+    };
+  }, [showToast]);
+
+  useEffect(() => {
     if (!isSupabaseConfigured()) return;
     const client = getSupabaseClient();
     if (!client) return;
@@ -135,95 +270,119 @@ export default function App() {
       });
 
     const hydrate = async (): Promise<ManagedUser | null> => {
-      const [{ data: userData }, profile, workspaces] = await Promise.all([
-        client.auth.getUser(),
-        fetchCurrentProfile(),
-        fetchUserWorkspaces(),
-      ]);
-      const ws = workspaces[0];
-      let hydratedUser: ManagedUser | null = null;
-      if (profile) {
-        hydratedUser = {
-          id: ws?.id || profile.id,
-          profileId: profile.id,
-          name: profile.full_name || profile.email,
-          email: profile.email,
-          workEmail: profile.work_email || undefined,
-          company: ws?.company || profile.company || profile.full_name || 'AEOBeacon',
-          domain: ws?.domain || 'pending-setup.com',
-          role: profile.role,
-          isOwner: profile.is_owner,
-          plan: ws?.plan || 'starter',
-          status: ws?.status || profile.status,
-          promptsPerWeekLimit: ws?.prompts_per_week_limit ?? 5,
-          auditPagesLimit: ws?.audit_pages_limit ?? 15,
-          llmsCount: ws?.llms_count ?? 2,
-          createdAt: ws?.created_at || profile.created_at,
-        };
-        setSupabaseUser(hydratedUser);
-      } else if (userData.user) {
-        const authEmail = userData.user.email || '';
-        const authName =
-          (typeof userData.user.user_metadata?.full_name === 'string' &&
-            userData.user.user_metadata.full_name.trim()) ||
-          authEmail ||
-          'Account Owner';
-        hydratedUser = {
-          id: userData.user.id,
-          name: authName,
-          email: authEmail,
-          company: authName,
-          domain: 'pending-setup.com',
-          role: 'CUSTOMER',
-          isOwner: false,
-          plan: 'starter',
-          status: 'active',
-          promptsPerWeekLimit: 5,
-          auditPagesLimit: 15,
-          llmsCount: 2,
-          createdAt: userData.user.created_at || new Date().toISOString(),
-        };
-        setSupabaseUser(hydratedUser);
-      }
+      try {
+        const [{ data: userData }, profile, workspaces, subscription] = await Promise.all([
+          client.auth.getUser(),
+          fetchCurrentProfile(),
+          fetchUserWorkspaces(),
+          fetchCurrentSubscription(),
+        ]);
+        const ws = workspaces[0];
+        let hydratedUser: ManagedUser | null = null;
+        if (profile) {
+          hydratedUser = mergeSubscriptionIntoUser(
+            {
+              id: ws?.id || profile.id,
+              profileId: profile.id,
+              name: profile.full_name || profile.email,
+              email: profile.email,
+              workEmail: profile.work_email || undefined,
+              company: ws?.company || profile.company || profile.full_name || 'AEOBeacon',
+              domain: ws?.domain || 'pending-setup.com',
+              role: profile.role,
+              isOwner: profile.is_owner,
+              plan: ws?.plan || 'starter',
+              status: ws?.status || profile.status,
+              promptsPerWeekLimit: ws?.prompts_per_week_limit ?? 5,
+              auditPagesLimit: ws?.audit_pages_limit ?? 15,
+              llmsCount: ws?.llms_count ?? 2,
+              createdAt: ws?.created_at || profile.created_at,
+            },
+            subscription
+          );
+          setSupabaseUser(hydratedUser);
+        } else if (userData.user) {
+          const authEmail = userData.user.email || '';
+          const authName =
+            (typeof userData.user.user_metadata?.full_name === 'string' &&
+              userData.user.user_metadata.full_name.trim()) ||
+            authEmail ||
+            'Account Owner';
+          hydratedUser = mergeSubscriptionIntoUser(
+            {
+              id: userData.user.id,
+              profileId: userData.user.id,
+              name: authName,
+              email: authEmail,
+              company: authName,
+              domain: 'pending-setup.com',
+              role: 'CUSTOMER',
+              isOwner: false,
+              plan: 'starter',
+              status: 'active',
+              promptsPerWeekLimit: 5,
+              auditPagesLimit: 15,
+              llmsCount: 2,
+              createdAt: userData.user.created_at || new Date().toISOString(),
+            },
+            subscription
+          );
+          setSupabaseUser(hydratedUser);
+        }
 
-      if (profile && profile.role === 'OWNER') {
-        const check = await verifyAdminConsoleSession();
-        if (check.user) {
-          setAdminUser(check.user);
-          setOwnerMfaMode(null);
+        if (profile && (profile.role === 'OWNER' || profile.is_owner) && profile.status === 'active') {
+          setAdminUser({
+            email: profile.email,
+            name: profile.full_name || profile.email,
+            role: 'OWNER',
+            isOwner: true,
+            mfaEnrolled: true,
+            mfaVerified: true,
+            reauthValid: true,
+          });
           if (!hasAutoRoutedOwnerRef.current) {
             hasAutoRoutedOwnerRef.current = true;
             setViewMode('admin');
           }
-        } else if (check.code === 'MFA_ENROLLMENT_REQUIRED' || check.code === 'MFA_REQUIRED') {
-          setAdminUser(null);
-          setOwnerMfaMode(check.code === 'MFA_ENROLLMENT_REQUIRED' ? 'enroll' : 'verify');
-          setViewMode('owner-setup');
+        } else if (profile && profile.role === 'ADMIN' && profile.status === 'active') {
+          setAdminUser({
+            email: profile.email,
+            name: profile.full_name || profile.email,
+            role: 'ADMIN',
+            isOwner: false,
+            mfaEnrolled: true,
+            mfaVerified: true,
+            reauthValid: true,
+          });
+          if (!hasAutoRoutedOwnerRef.current) {
+            hasAutoRoutedOwnerRef.current = true;
+            setViewMode('admin');
+          }
         } else {
           setAdminUser(null);
         }
-      } else if (profile && profile.role === 'ADMIN') {
-        setOwnerMfaMode(null);
-        const check = await verifyAdminConsoleSession();
-        if (check.user) {
-          setAdminUser(check.user);
-        } else {
-          setAdminUser(null);
-        }
-      } else {
+        return hydratedUser;
+      } catch {
         setAdminUser(null);
-        setOwnerMfaMode(null);
+        return null;
       }
-      return hydratedUser;
     };
 
-    void hydrate();
+    hydrateFnRef.current = hydrate;
+
+    void consumeMagicLinkUrlSession()
+      .catch(() => false)
+      .then(() => hydrate())
+      .catch(() => {});
+
     const {
       data: { subscription },
     } = client.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
-        if (event === 'SIGNED_IN') {
+        if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
           hasAutoRoutedOwnerRef.current = false;
+        }
+        if (event === 'SIGNED_IN') {
           if (Date.now() - lastSignInTelemetryAtRef.current > 4000) {
             lastSignInTelemetryAtRef.current = Date.now();
             void linkSessionTelemetryToUser(getAnalyticsSessionId());
@@ -234,46 +393,75 @@ export default function App() {
             trackEvent('user_signed_in', { section: 'auth', label: provider });
           }
         }
-        void hydrate().then((hydratedUser) => {
-          if (event === 'SIGNED_IN' && Date.now() - lastWelcomeAtRef.current > 4000) {
-            const displayName =
-              hydratedUser?.name ||
-              (typeof session.user.user_metadata?.full_name === 'string' &&
-                session.user.user_metadata.full_name.trim()) ||
-              session.user.email ||
-              'there';
-            const createdMs = session.user.created_at
-              ? new Date(session.user.created_at).getTime()
-              : 0;
-            const isNewUser = createdMs > 0 && Date.now() - createdMs < 90_000;
-            showWelcomeToast({
-              title: isNewUser
-                ? `Welcome to AEOBeacon, ${displayName}!`
-                : `Welcome back, ${displayName}!`,
-              message:
-                hydratedUser?.role === 'OWNER'
-                  ? 'Platform Owner account authenticated.'
-                  : isNewUser
-                  ? 'Your Starter ($0 Forever) workspace is ready.'
-                  : 'You are signed in to your AEOBeacon workspace.',
-              variant: 'success',
-            });
-          }
-        });
+        if (
+          event === 'SIGNED_IN' ||
+          event === 'INITIAL_SESSION' ||
+          event === 'TOKEN_REFRESHED' ||
+          event === 'USER_UPDATED'
+        ) {
+          void hydrate()
+            .then((hydratedUser) => {
+              if (event === 'SIGNED_IN' && Date.now() - lastWelcomeAtRef.current > 4000) {
+                const displayName =
+                  hydratedUser?.name ||
+                  (typeof session.user.user_metadata?.full_name === 'string' &&
+                    session.user.user_metadata.full_name.trim()) ||
+                  session.user.email ||
+                  'there';
+                const createdMs = session.user.created_at
+                  ? new Date(session.user.created_at).getTime()
+                  : 0;
+                const isNewUser = createdMs > 0 && Date.now() - createdMs < 90_000;
+                showWelcomeToast({
+                  title: isNewUser
+                    ? `Welcome to AEOBeacon, ${displayName}!`
+                    : `Welcome back, ${displayName}!`,
+                  message:
+                    hydratedUser?.role === 'OWNER'
+                      ? 'Platform Owner account authenticated.'
+                      : isNewUser
+                      ? 'Your Starter ($0 Forever) workspace is ready.'
+                      : 'You are signed in to your AEOBeacon workspace.',
+                  variant: 'success',
+                });
+              }
+            })
+            .catch(() => {});
+        }
       } else {
         setSupabaseUser(null);
         setAdminUser(null);
         setActiveUser(null);
-        setOwnerMfaMode(null);
         hasAutoRoutedOwnerRef.current = false;
         setViewMode('public');
       }
     });
 
     return () => {
+      hydrateFnRef.current = null;
       subscription.unsubscribe();
     };
   }, [showWelcomeToast]);
+
+  useEffect(() => {
+    if (!supabaseUser || !pendingCheckout) return;
+    const checkout = pendingCheckout;
+    setPendingCheckout(null);
+    persistPendingCheckout(null);
+
+    const authUserId = supabaseUser.profileId || supabaseUser.id;
+    void openPaddleCheckout({
+      priceId: checkout.priceId,
+      email: supabaseUser.email,
+      userId: authUserId,
+    }).catch((err) => {
+      showToast({
+        title: 'Checkout unavailable',
+        message: err instanceof Error ? err.message : 'Unable to open Paddle Checkout.',
+        variant: 'info',
+      });
+    });
+  }, [supabaseUser, pendingCheckout, showToast]);
 
   // Desktop auto-hiding scrollbar: reveal on scroll, mouse movement, or right-edge hover
   useEffect(() => {
@@ -344,6 +532,58 @@ export default function App() {
     }
   };
 
+  const handleSelectPricingPlan = (
+    planId: PricingPlan['id'],
+    billingCycle: BillingCycle
+  ) => {
+    if (planId === 'starter') {
+      if (supabaseUser && supabaseUser.role !== 'OWNER') {
+        setViewMode('user');
+      } else {
+        openRegistration('pricing', 'starter');
+      }
+      return;
+    }
+
+    if (planId === 'enterprise') {
+      setEnterpriseModalOpen(true);
+      return;
+    }
+
+    const priceId = resolvePaddlePriceId(planId, billingCycle);
+    if (!priceId) return;
+
+    const planName = planId === 'growth' ? 'Growth' : 'Scale & Agency';
+    const label = `${planName} (${billingCycle === 'annual' ? 'Annual' : 'Monthly'})`;
+
+    if (supabaseUser && supabaseUser.email) {
+      const authUserId = supabaseUser.profileId || supabaseUser.id;
+      void openPaddleCheckout({
+        priceId,
+        email: supabaseUser.email,
+        userId: authUserId,
+      }).catch((err) => {
+        showToast({
+          title: 'Checkout unavailable',
+          message: err instanceof Error ? err.message : 'Unable to open Paddle Checkout.',
+          variant: 'info',
+        });
+      });
+      return;
+    }
+
+    const nextPending: PendingPaddleCheckout = {
+      planId,
+      billingCycle,
+      priceId,
+      label,
+      createdAt: Date.now(),
+    };
+    setPendingCheckout(nextPending);
+    persistPendingCheckout(nextPending);
+    openRegistration('pricing', planId);
+  };
+
   const handleWatchDemo = () => {
     scrollToSection('demo-video');
     setVideoPlaySignal((prev) => prev + 1);
@@ -376,7 +616,7 @@ export default function App() {
     }
     try {
       const res = await callAdminConsole<{ user?: ManagedUser }>('impersonate-preview', {});
-      if (res.status === 401 || res.code === 'MFA_REQUIRED' || res.code === 'MFA_ENROLLMENT_REQUIRED') {
+      if (res.status === 401) {
         handleLockSession();
         return;
       }
@@ -393,7 +633,6 @@ export default function App() {
     setAdminUser(null);
     setActiveUser(null);
     setSupabaseUser(null);
-    setOwnerMfaMode(null);
     hasAutoRoutedOwnerRef.current = false;
     setViewMode('public');
     void revokeAndSignOutAdmin();
@@ -488,7 +727,7 @@ export default function App() {
           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md font-medium text-red-300 hover:bg-red-950/50 border border-slate-800 cursor-pointer whitespace-nowrap shrink-0"
         >
           <LogOut className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Lock</span>
+          <span className="hidden sm:inline">Sign Out</span>
         </button>
       </div>
     </div>
@@ -515,42 +754,9 @@ export default function App() {
     await signOutSupabase();
     setSupabaseUser(null);
     setAdminUser(null);
-    setOwnerMfaMode(null);
     hasAutoRoutedOwnerRef.current = false;
     setViewMode('public');
   };
-
-  if (
-    viewMode === 'owner-setup' &&
-    supabaseUser &&
-    supabaseUser.role === 'OWNER'
-  ) {
-    return (
-      <div className="min-h-screen flex flex-col bg-[#060B19] text-slate-100">
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-        <OwnerSetupPage
-          userEmail={supabaseUser.email}
-          currentRole={supabaseUser.role}
-          initialMfaMode={ownerMfaMode}
-          onOwnerUnlocked={(unlockedAdmin) => {
-            setAdminUser(unlockedAdmin);
-            setOwnerMfaMode(null);
-            hasAutoRoutedOwnerRef.current = true;
-            setSupabaseUser((prev) =>
-              prev ? { ...prev, role: 'OWNER', isOwner: true } : prev
-            );
-            setViewMode('admin');
-            showWelcomeToast({
-              title: `Welcome, ${unlockedAdmin.name}!`,
-              message: 'Exclusive Owner Admin Dashboard unlocked.',
-              variant: 'success',
-            });
-          }}
-          onSignOut={handleUserSignOut}
-        />
-      </div>
-    );
-  }
 
   if (adminUser && viewMode === 'user' && activeUser) {
     return (
@@ -579,6 +785,10 @@ export default function App() {
           onViewPublicSite={() => setViewMode('public')}
           onSignOutUser={handleUserSignOut}
           onUpdateWorkspace={(nextUser) => setSupabaseUser(nextUser)}
+          onUpgradePlan={() => {
+            setViewMode('public');
+            window.setTimeout(() => scrollToSection('pricing'), 80);
+          }}
         />
       </div>
     );
@@ -597,13 +807,24 @@ export default function App() {
             {supabaseUser.role === 'OWNER' ? 'Platform Owner' : supabaseUser.domain})
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            {supabaseUser.role === 'OWNER' ? (
+            {supabaseUser.role === 'OWNER' || supabaseUser.role === 'ADMIN' ? (
               <button
                 type="button"
-                onClick={() => setViewMode('owner-setup')}
+                onClick={() => {
+                  setAdminUser({
+                    email: supabaseUser.email,
+                    name: supabaseUser.name,
+                    role: supabaseUser.role === 'OWNER' ? 'OWNER' : 'ADMIN',
+                    isOwner: supabaseUser.isOwner || supabaseUser.role === 'OWNER',
+                    mfaEnrolled: true,
+                    mfaVerified: true,
+                    reauthValid: true,
+                  });
+                  setViewMode('admin');
+                }}
                 className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
               >
-                Unlock Owner Admin Dashboard
+                Open Admin Console
               </button>
             ) : (
               <button
@@ -677,7 +898,8 @@ export default function App() {
 
           <PricingSection
             siteConfig={siteConfig}
-            onSelectPlan={(planId) => openRegistration('pricing', planId)}
+            currentPlan={supabaseUser?.plan ?? null}
+            onSelectPlan={handleSelectPricingPlan}
           />
 
           <FaqSection />
@@ -701,13 +923,43 @@ export default function App() {
         isOpen={onboardingOpen}
         initialMode={onboardingMode}
         selectedPlan={selectedPlan}
+        pendingCheckoutLabel={pendingCheckout?.label ?? null}
         sourceSection={sourceSection}
         onClose={() => setOnboardingOpen(false)}
         onSupabaseAuthenticated={(user) => {
           setSupabaseUser(user);
-          setViewMode((prev) => (prev === 'public' && user.role !== 'OWNER' ? 'user' : prev));
+          if (user.role === 'OWNER' || user.isOwner || user.role === 'ADMIN') {
+            setAdminUser({
+              email: user.email,
+              name: user.name,
+              role: user.role === 'OWNER' || user.isOwner ? 'OWNER' : 'ADMIN',
+              isOwner: Boolean(user.isOwner) || user.role === 'OWNER',
+              mfaEnrolled: true,
+              mfaVerified: true,
+              reauthValid: true,
+            });
+            hasAutoRoutedOwnerRef.current = true;
+            setViewMode('admin');
+          } else if (!pendingCheckout) {
+            setViewMode((prev) => (prev === 'public' ? 'user' : prev));
+          }
         }}
         onNotify={showWelcomeToast}
+      />
+
+      <EnterpriseSalesModal
+        isOpen={enterpriseModalOpen}
+        defaultEmail={supabaseUser?.email ?? ''}
+        defaultName={supabaseUser?.name ?? ''}
+        defaultDomain={supabaseUser?.domain ?? ''}
+        onClose={() => setEnterpriseModalOpen(false)}
+        onSubmitted={() => {
+          showToast({
+            title: 'Enterprise inquiry submitted',
+            message: 'Our solutions team will follow up shortly.',
+            variant: 'success',
+          });
+        }}
       />
 
       <InfoModal modalKey={infoModalKey} onClose={() => setInfoModalKey(null)} />

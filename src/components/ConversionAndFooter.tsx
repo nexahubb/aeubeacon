@@ -214,7 +214,10 @@ export function ConversionAndFooter({
           </div>
 
           <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-            <span>&copy; {new Date().getFullYear()} AEOBeacon. All rights reserved.</span>
+            <span>
+              &copy; {new Date().getFullYear()} AEOBeacon. All rights reserved. Payments processed
+              by Paddle.com (Merchant of Record).
+            </span>
             <span>support@aeobeacon.com</span>
           </div>
         </div>

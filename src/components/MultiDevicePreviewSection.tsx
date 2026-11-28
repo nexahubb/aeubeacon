@@ -24,7 +24,7 @@ import {
   PLATFORM_METRICS,
   TREND_LABELS,
   VISIBILITY_TREND_SERIES,
-} from '../data/demoData';
+} from '../types/admin';
 import { trackEvent } from '../lib/analytics';
 
 interface MultiDevicePreviewSectionProps {

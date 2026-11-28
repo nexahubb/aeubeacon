@@ -1,4 +1,4 @@
-import { TREND_LABELS } from '../data/demoData';
+import { TREND_LABELS } from '../types/admin';
 
 interface VisibilityTrendChartProps {
   series: number[];

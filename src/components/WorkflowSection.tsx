@@ -10,7 +10,7 @@ import {
   Link2,
   SlidersHorizontal,
 } from 'lucide-react';
-import { WORKFLOW_STEPS, COMPETITOR_ROWS, CITATION_SOURCES } from '../data/demoData';
+import { WORKFLOW_STEPS, COMPETITOR_ROWS, CITATION_SOURCES } from '../types/admin';
 import { trackEvent } from '../lib/analytics';
 import { SpotlightSurface } from './InteractiveSurface';
 

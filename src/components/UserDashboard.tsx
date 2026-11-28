@@ -25,8 +25,8 @@ import {
   PLATFORM_METRICS,
   VISIBILITY_TREND_SERIES,
   type AIPlatformId,
-} from '../data/demoData';
-import type { ManagedUser } from '../types/admin';
+  type ManagedUser,
+} from '../types/admin';
 import { trackEvent } from '../lib/analytics';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import {
@@ -44,6 +44,7 @@ interface UserDashboardProps {
   onViewPublicSite: () => void;
   onSignOutUser?: () => void;
   onUpdateWorkspace?: (nextUser: ManagedUser) => void;
+  onUpgradePlan?: () => void;
 }
 
 type WorkspaceTab = 'overview' | 'competitors' | 'citations' | 'audit' | 'tasks';
@@ -92,6 +93,7 @@ export function UserDashboard({
   onViewPublicSite,
   onSignOutUser,
   onUpdateWorkspace,
+  onUpgradePlan,
 }: UserDashboardProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
   const [selectedPlatform, setSelectedPlatform] = useState<AIPlatformId>('all');
@@ -313,7 +315,8 @@ export function UserDashboard({
                   {user.company}
                 </span>
                 <span className="px-2 py-0.5 text-[10px] font-semibold uppercase rounded bg-blue-600/20 text-blue-300 border border-blue-500/40 shrink-0">
-                  {user.plan}
+                  {user.plan === 'agency' ? 'scale' : user.plan}
+                  {user.billingCycle ? ` · ${user.billingCycle}` : ''}
                 </span>
               </div>
               <div className="text-xs font-mono text-teal-400 truncate">
@@ -472,6 +475,16 @@ export function UserDashboard({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer whitespace-nowrap"
               >
                 <span>Upgrade Plan in Admin</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {isStarter && !isAdminImpersonation && onUpgradePlan && (
+              <button
+                type="button"
+                onClick={onUpgradePlan}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                <span>Upgrade Plan</span>
                 <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
             )}
@@ -681,9 +694,18 @@ export function UserDashboard({
                 </h2>
                 <p className="text-xs text-slate-400 leading-relaxed">
                   Starter focuses on 5 weekly prompts across 2 core LLMs. Upgrade this workspace to
-                  Growth or Scale in the Admin Console to unlock head-to-head competitor share and
-                  alerts.
+                  Growth or Scale to unlock head-to-head competitor share and alerts.
                 </p>
+                {!isAdminImpersonation && onUpgradePlan && (
+                  <button
+                    type="button"
+                    onClick={onUpgradePlan}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer"
+                  >
+                    <span>View Paid Plans</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -734,6 +756,16 @@ export function UserDashboard({
                   Upgrade to Growth ($38/mo annual) to uncover third-party publications citing
                   competitors instead of {user.domain}.
                 </p>
+                {!isAdminImpersonation && onUpgradePlan && (
+                  <button
+                    type="button"
+                    onClick={onUpgradePlan}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer"
+                  >
+                    <span>Upgrade with Paddle</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-3">

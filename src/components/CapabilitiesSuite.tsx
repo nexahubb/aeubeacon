@@ -15,7 +15,7 @@ import {
   COMPETITOR_ROWS,
   OPTIMIZATION_TASKS,
   PLATFORM_METRICS,
-} from '../data/demoData';
+} from '../types/admin';
 import { trackEvent } from '../lib/analytics';
 import { TrustIndicators } from './TrustIndicators';
 

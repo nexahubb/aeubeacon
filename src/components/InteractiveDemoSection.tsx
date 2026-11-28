@@ -19,7 +19,7 @@ import {
   OptimizationTask,
   PLATFORM_METRICS,
   VISIBILITY_TREND_SERIES,
-} from '../data/demoData';
+} from '../types/admin';
 import { trackEvent } from '../lib/analytics';
 import { TrustIndicators } from './TrustIndicators';
 import { VisibilityTrendChart } from './VisibilityTrendChart';

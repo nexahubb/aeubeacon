@@ -25,6 +25,15 @@ const denoResolver: DnsResolver = {
   resolveCname: (host) => Deno.resolveDns(host, 'CNAME'),
 };
 
+function isAllowedPreviewOrigin(origin: string): boolean {
+  return (
+    origin === 'http://localhost:3000' ||
+    origin === 'http://127.0.0.1:3000' ||
+    /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(origin) ||
+    /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)
+  );
+}
+
 function buildCorsHeaders(req: Request): Record<string, string> {
   const configured = (
     Deno.env.get('ALLOWED_ORIGIN') ||
@@ -33,13 +42,16 @@ function buildCorsHeaders(req: Request): Record<string, string> {
     ''
   )
     .split(',')
-    .map((v) => v.trim())
+    .map((v) => v.trim().replace(/\/+$/, ''))
     .filter(Boolean);
-  const reqOrigin = (req.headers.get('Origin') || '').trim();
+  const reqOrigin = (req.headers.get('Origin') || '').trim().replace(/\/+$/, '');
   const matched =
-    reqOrigin && (configured.includes(reqOrigin) || reqOrigin === 'http://localhost:3000')
+    reqOrigin &&
+    (configured.includes('*') ||
+      configured.includes(reqOrigin) ||
+      isAllowedPreviewOrigin(reqOrigin))
       ? reqOrigin
-      : configured[0] || 'https://localhost';
+      : configured[0] || 'http://localhost:3000';
 
   return {
     'Access-Control-Allow-Origin': matched,

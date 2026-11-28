@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { INFO_MODALS } from '../data/demoData';
+import { INFO_MODALS } from '../types/admin';
 
 interface InfoModalProps {
   modalKey: 'docs' | 'privacy' | 'terms' | 'refund' | 'contact' | null;
@@ -18,7 +18,7 @@ export function InfoModal({ modalKey, onClose }: InfoModalProps) {
       aria-labelledby="info-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
     >
-      <div className="w-full max-w-lg bg-[#0B1224] text-slate-100 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+      <div className="w-full max-w-2xl bg-[#0B1224] text-slate-100 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-800 bg-[#0E1730] flex items-center justify-between gap-4">
           <h2 id="info-modal-title" className="font-display text-lg font-bold text-white">
             {content.title}

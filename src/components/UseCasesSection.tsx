@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { INDUSTRY_USE_CASES } from '../data/demoData';
+import { INDUSTRY_USE_CASES } from '../types/admin';
 import { ArrowRight, CheckCircle2 } from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
 

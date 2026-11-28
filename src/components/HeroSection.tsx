@@ -17,7 +17,7 @@ import {
   COMPETITOR_ROWS,
   VISIBILITY_TREND_SERIES,
   TREND_LABELS,
-} from '../data/demoData';
+} from '../types/admin';
 
 interface HeroSectionProps {
   onStartFree: (sourceSection: string) => void;

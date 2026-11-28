@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
-import { FAQ_ITEMS } from '../data/demoData';
+import { FAQ_ITEMS } from '../types/admin';
 
 export function FaqSection() {
   const [openIdx, setOpenIdx] = useState<number | null>(0);

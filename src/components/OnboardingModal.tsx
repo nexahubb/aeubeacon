@@ -20,6 +20,7 @@ interface OnboardingModalProps {
   isOpen: boolean;
   initialMode: OnboardingMode;
   selectedPlan?: string;
+  pendingCheckoutLabel?: string | null;
   sourceSection: string;
   onClose: () => void;
   onSupabaseAuthenticated?: (user: ManagedUser) => void;
@@ -69,6 +70,7 @@ export function OnboardingModal({
   isOpen,
   initialMode,
   selectedPlan = 'starter',
+  pendingCheckoutLabel = null,
   sourceSection,
   onClose,
   onSupabaseAuthenticated,
@@ -137,6 +139,7 @@ export function OnboardingModal({
     if (profile && ws) {
       const userObj: ManagedUser = {
         id: ws.id,
+        profileId: profile.id,
         name: profile.full_name || profile.email,
         email: profile.email,
         workEmail: profile.work_email || undefined,
@@ -427,6 +430,12 @@ export function OnboardingModal({
         </div>
 
         <div className="p-6">
+          {pendingCheckoutLabel && (mode === 'register' || mode === 'signin') && (
+            <div className="mb-4 rounded-lg bg-blue-950/60 border border-blue-500/40 px-3.5 py-2.5 text-xs text-blue-100">
+              Sign in or create an account to continue directly to checkout for{' '}
+              <strong className="text-white">{pendingCheckoutLabel}</strong>.
+            </div>
+          )}
           {mode === 'audit' ? (
             <div className="space-y-5">
               <div>

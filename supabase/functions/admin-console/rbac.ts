@@ -11,11 +11,17 @@ export type AdminAction =
   | 'update-security-settings'
   | 'clear-analytics'
   | 'impersonate-preview'
+  | 'user-telemetry'
   | 'revoke-session'
   | 'bi-report'
   | 'create-campaign'
   | 'delete-campaign'
-  | 'record-subscription-event';
+  | 'record-subscription-event'
+  | 'agents-list'
+  | 'agent-create'
+  | 'agent-update'
+  | 'agent-delete'
+  | 'agent-run';
 
 export interface ActorContext {
   userId: string;
@@ -26,6 +32,8 @@ export interface ActorContext {
   aal: string;
   mfaEnrolled: boolean;
   requireOwnerMfa: boolean;
+  emailConfirmed?: boolean;
+  emailOtpVerified?: boolean;
 }
 
 export interface TargetAccountState {
@@ -53,7 +61,6 @@ export function checkActorSessionAccess(actor: ActorContext): RbacDecision {
       error: 'Only OWNER or appointed ADMIN accounts may access the governance console.',
     };
   }
-  // TOTP QR enforcement removed so OWNER can authenticate via Email / Email OTP session
   return { allowed: true, status: 200 };
 }
 
@@ -79,6 +86,11 @@ export function authorizeAdminAction(params: {
     'create-campaign',
     'delete-campaign',
     'record-subscription-event',
+    'agents-list',
+    'agent-create',
+    'agent-update',
+    'agent-delete',
+    'agent-run',
   ];
 
   if (ownerOnlyActions.includes(params.action) && !isOwnerActor) {
@@ -143,7 +155,7 @@ export function authorizeAdminAction(params: {
     }
   }
 
-  if (params.action === 'impersonate-preview') {
+  if (params.action === 'impersonate-preview' || params.action === 'user-telemetry') {
     if (!params.target) {
       return { allowed: false, status: 404, error: 'Target workspace not found.' };
     }
@@ -158,7 +170,7 @@ export function authorizeAdminAction(params: {
       return {
         allowed: false,
         status: 403,
-        error: 'Administrators cannot impersonate another administrator.',
+        error: 'Administrators cannot inspect another administrator.',
       };
     }
   }
