@@ -968,7 +968,16 @@ describe('7. Autonomous Executive AI Agents RBAC, Live Analysis & Guardrails (00
           scanned_at: '2026-11-27T00:00:00.000Z',
         },
       ],
-      trackedPrompts: [],
+      trackedPrompts: [
+        {
+          id: 'tp-stalled',
+          workspace_id: 'ws-stalled',
+          intent_stage: 'commercial',
+          schedule: 'weekly',
+          is_active: true,
+          created_at: '2026-11-01T00:00:00.000Z',
+        },
+      ],
       visibilitySnapshots: [],
       optimizationTasks: [
         {
